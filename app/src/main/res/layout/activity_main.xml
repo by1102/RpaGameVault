@@ -123,7 +123,7 @@
             android:layout_height="52dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
-            android:text="导入 ZIP 压缩包"
+            android:text="导入游戏压缩包"
             android:textStyle="bold"
             app:cornerRadius="12dp" />
 
@@ -183,7 +183,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:gravity="center"
-                android:text="点击上方按钮，自动扫描 Download 里的游戏压缩包或 APK/RPA 文件，一键解压归位并记账，卸载时一键清空全部残留。"
+                android:text="点击上方按钮，自动扫描 Download 等目录里的 ZIP / 7z / RAR 压缩包或零散 APK/RPA 文件，一键解压归位并记账，卸载时一键清空全部残留。"
                 android:textColor="@color/text_secondary"
                 android:textSize="13sp" />
         </LinearLayout>

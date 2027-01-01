@@ -21,15 +21,18 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.rpagamevault.app.data.LedgerRepository
 import com.rpagamevault.app.databinding.ActivityMainBinding
+import com.rpagamevault.app.databinding.DialogFilePickerBinding
 import com.rpagamevault.app.databinding.DialogInstallConfigBinding
 import com.rpagamevault.app.databinding.DialogPasswordBinding
 import com.rpagamevault.app.databinding.DialogProgressBinding
 import com.rpagamevault.app.model.GameRecord
+import com.rpagamevault.app.ui.FilePickerAdapter
 import com.rpagamevault.app.ui.GameAdapter
 import com.rpagamevault.app.ui.GameUiItem
 import com.rpagamevault.app.util.ApkMeta
@@ -200,7 +203,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== 模式 A: 导入 ZIP 压缩包 ====================
+    // ==================== 模式 A: 导入游戏压缩包 (ZIP / 7z / RAR) ====================
 
     private fun startZipImportFlow() {
         if (!ensurePermissionsReady()) return
@@ -208,7 +211,7 @@ class MainActivity : AppCompatActivity() {
 
         val cancelled = AtomicBoolean(false)
         val progressUi = showProgressDialog(
-            title = "正在扫描下载目录中的 ZIP...",
+            title = "正在扫描下载目录中的压缩包...",
             initialDetail = "正在检索常见下载目录..."
         ) {
             cancelled.set(true)
@@ -216,21 +219,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         activeOperationJob = lifecycleScope.launch {
-            val scanResult = try {
+            val archives = try {
                 withContext(Dispatchers.IO) {
-                    val zips = FileScanner.scanByExtensions(
-                        extensions = setOf("zip"),
+                    FileScanner.scanByExtensions(
+                        extensions = setOf("zip", "7z", "rar"),
                         shouldContinue = { !cancelled.get() && isActive }
                     ) { dirs, matched ->
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed) {
                                 progressUi.binding.tvProgressDetail.text =
-                                    "已扫描 $dirs 个目录 · 发现 $matched 个 ZIP"
+                                    "已扫描 $dirs 个目录 · 发现 $matched 个压缩包"
                             }
                         }
                     }
-                    val labels = zips.map { it.toListLabel() }.toTypedArray()
-                    zips to labels
                 }
             } catch (e: CancellationException) {
                 return@launch
@@ -246,23 +247,22 @@ class MainActivity : AppCompatActivity() {
 
             if (cancelled.get() || isFinishing || isDestroyed) return@launch
 
-            val (zips, labels) = scanResult
-            if (zips.isEmpty()) {
+            if (archives.isEmpty()) {
                 Toast.makeText(
                     this@MainActivity,
-                    "在 Download、Quark、BaiduNetdisk 等常见下载目录中未找到 .zip 文件",
+                    "在 Download、Quark、BaiduNetdisk 等常见下载目录中未找到 .zip / .7z / .rar 文件",
                     Toast.LENGTH_LONG
                 ).show()
                 return@launch
             }
 
-            MaterialAlertDialogBuilder(this@MainActivity)
-                .setTitle("选择要安装的游戏 ZIP 包（共 ${zips.size} 个）")
-                .setItems(labels) { _, which ->
-                    inspectAndConfirmZip(zips[which].file)
-                }
-                .setNegativeButton("取消", null)
-                .show()
+            showSingleFilePickerDialog(
+                title = "选择游戏压缩包（共 ${archives.size} 个）",
+                subtitle = "支持 ZIP / 7z / RAR · 按修改时间从新到旧",
+                files = archives
+            ) { chosen ->
+                inspectAndConfirmZip(chosen.file)
+            }
         }
     }
 
@@ -305,11 +305,17 @@ class MainActivity : AppCompatActivity() {
             if (cancelled.get() || isFinishing || isDestroyed) return@launch
 
             archiveError?.let { e ->
-                if (e.errorType == ArchiveErrorType.WRONG_PASSWORD) {
-                    Toast.makeText(this@MainActivity, "解压密码错误，请重新输入", Toast.LENGTH_SHORT).show()
-                    promptZipPassword(zipFile, errorHint = e.userMessage)
-                } else {
-                    showArchiveErrorDialog("压缩包读取失败", e.userMessage, e.technicalDetail)
+                when (e.errorType) {
+                    ArchiveErrorType.PASSWORD_REQUIRED -> {
+                        promptZipPassword(zipFile, errorHint = null)
+                    }
+                    ArchiveErrorType.WRONG_PASSWORD -> {
+                        Toast.makeText(this@MainActivity, "解压密码错误，请重新输入", Toast.LENGTH_SHORT).show()
+                        promptZipPassword(zipFile, errorHint = e.userMessage)
+                    }
+                    else -> {
+                        showArchiveErrorDialog("压缩包读取失败", e.userMessage, e.technicalDetail)
+                    }
                 }
                 return@launch
             }
@@ -582,9 +588,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     val apks = matched.filter { it.extension == "apk" }
                     val rpas = matched.filter { it.extension == "rpa" }
-                    val apkLabels = apks.map { it.toListLabel() }.toTypedArray()
-                    val rpaLabels = rpas.map { it.toCompactLabel() }.toTypedArray()
-                    LooseScanBundle(apks, rpas, apkLabels, rpaLabels)
+                    LooseScanBundle(apks, rpas)
                 }
             } catch (e: CancellationException) {
                 return@launch
@@ -609,46 +613,39 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
 
-            MaterialAlertDialogBuilder(this@MainActivity)
-                .setTitle("第 1 步：选择游戏 APK 安装包（共 ${scanBundle.apks.size} 个）")
-                .setItems(scanBundle.apkLabels) { _, which ->
-                    val chosenApk = scanBundle.apks[which].file
-                    if (scanBundle.rpas.isEmpty()) {
-                        prepareLooseConfirmDialog(chosenApk, emptyList())
-                    } else {
-                        pickRpaFilesForLooseImport(chosenApk, scanBundle.rpas, scanBundle.rpaLabels)
-                    }
+            showSingleFilePickerDialog(
+                title = "第 1 步：选择游戏 APK（共 ${scanBundle.apks.size} 个）",
+                subtitle = "按修改时间从新到旧",
+                files = scanBundle.apks
+            ) { chosen ->
+                val chosenApk = chosen.file
+                if (scanBundle.rpas.isEmpty()) {
+                    prepareLooseConfirmDialog(chosenApk, emptyList())
+                } else {
+                    pickRpaFilesForLooseImport(chosenApk, scanBundle.rpas)
                 }
-                .setNegativeButton("取消", null)
-                .show()
+            }
         }
     }
 
     private data class LooseScanBundle(
         val apks: List<ScannedFile>,
-        val rpas: List<ScannedFile>,
-        val apkLabels: Array<String>,
-        val rpaLabels: Array<String>
+        val rpas: List<ScannedFile>
     )
 
     private fun pickRpaFilesForLooseImport(
         chosenApk: File,
-        rpas: List<ScannedFile>,
-        rpaLabels: Array<String>
+        rpas: List<ScannedFile>
     ) {
-        val checked = BooleanArray(rpas.size) { false }
-
-        MaterialAlertDialogBuilder(this)
-            .setTitle("第 2 步：勾选配套的 .rpa 数据包（没有可直接点下一步）")
-            .setMultiChoiceItems(rpaLabels, checked) { _, index, isChecked ->
-                checked[index] = isChecked
-            }
-            .setPositiveButton("下一步") { _, _ ->
-                val selectedRpas = rpas.filterIndexed { index, _ -> checked[index] }.map { it.file }
-                prepareLooseConfirmDialog(chosenApk, selectedRpas)
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        showMultiFilePickerDialog(
+            title = "第 2 步：勾选 .rpa 数据包",
+            emptySelectionHint = "未勾选将按单 APK 安装",
+            positiveButtonText = "下一步",
+            files = rpas,
+            allowEmptyConfirm = true
+        ) { selectedRpas ->
+            prepareLooseConfirmDialog(chosenApk, selectedRpas.map { it.file })
+        }
     }
 
     private fun prepareLooseConfirmDialog(apkFile: File, rpaFiles: List<File>) {
@@ -910,9 +907,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         activeOperationJob = lifecycleScope.launch {
-            val scanResult = try {
+            val largeFiles = try {
                 withContext(Dispatchers.IO) {
-                    val largeFiles = FileScanner.scanResidualLargeFiles(
+                    FileScanner.scanResidualLargeFiles(
                         minBytes = 50L * 1024L * 1024L,
                         shouldContinue = { !cancelled.get() && isActive }
                     ) { dirs, count ->
@@ -923,8 +920,6 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    val labels = largeFiles.map { it.toCompactLabel() }.toTypedArray()
-                    largeFiles to labels
                 }
             } catch (e: CancellationException) {
                 return@launch
@@ -940,30 +935,27 @@ class MainActivity : AppCompatActivity() {
 
             if (cancelled.get() || isFinishing || isDestroyed) return@launch
 
-            val (largeFiles, labels) = scanResult
             if (largeFiles.isEmpty()) {
                 Toast.makeText(this@MainActivity, "下载目录很干净，没有超过 50MB 的游戏安装包残留", Toast.LENGTH_SHORT).show()
                 return@launch
             }
 
-            val checked = BooleanArray(largeFiles.size) { false }
-
-            MaterialAlertDialogBuilder(this@MainActivity)
-                .setTitle("清理下载目录大文件残留（>50MB）")
-                .setMultiChoiceItems(labels, checked) { _, index, isChecked ->
-                    checked[index] = isChecked
-                }
-                .setPositiveButton("永久删除选中项") { _, _ ->
-                    val toDelete = largeFiles.filterIndexed { index, _ -> checked[index] }
-                    if (toDelete.isEmpty()) return@setPositiveButton
-                    lifecycleScope.launch {
-                        val freed = withContext(Dispatchers.IO) {
-                            var sum = 0L
-                            toDelete.forEach { item ->
-                                if (item.file.delete()) sum += item.sizeBytes
-                            }
-                            sum
+            showMultiFilePickerDialog(
+                title = "清理下载目录大文件残留（>50MB）",
+                emptySelectionHint = "请勾选要删除的大文件",
+                positiveButtonText = "永久删除选中项",
+                files = largeFiles,
+                allowEmptyConfirm = false
+            ) { toDelete ->
+                lifecycleScope.launch {
+                    val freed = withContext(Dispatchers.IO) {
+                        var sum = 0L
+                        toDelete.forEach { item ->
+                            if (item.file.delete()) sum += item.sizeBytes
                         }
+                        sum
+                    }
+                    if (!isFinishing && !isDestroyed) {
                         Toast.makeText(
                             this@MainActivity,
                             "已彻底删除 ${toDelete.size} 个文件，释放 ${FileUtils.formatSize(freed)}",
@@ -971,9 +963,123 @@ class MainActivity : AppCompatActivity() {
                         ).show()
                     }
                 }
-                .setNegativeButton("取消", null)
-                .show()
+            }
         }
+    }
+
+    // ==================== 卡片式文件选择器弹窗 ====================
+
+    private fun showSingleFilePickerDialog(
+        title: String,
+        subtitle: String,
+        files: List<ScannedFile>,
+        onPicked: (ScannedFile) -> Unit
+    ) {
+        val pickerBinding = DialogFilePickerBinding.inflate(LayoutInflater.from(this))
+        pickerBinding.tvPickerSubtitle.text = subtitle
+        pickerBinding.btnToggleAll.visibility = View.GONE
+
+        var dialogRef: AlertDialog? = null
+        val pickerAdapter = FilePickerAdapter(
+            allItems = files,
+            multiSelect = false,
+            onSingleClick = { chosen ->
+                safeDismiss(dialogRef)
+                onPicked(chosen)
+            }
+        )
+
+        pickerBinding.rvFiles.layoutManager = LinearLayoutManager(this)
+        pickerBinding.rvFiles.adapter = pickerAdapter
+        if (files.size > 4) {
+            val lp = pickerBinding.rvFiles.layoutParams
+            lp.height = (resources.displayMetrics.heightPixels * 0.55f).toInt()
+            pickerBinding.rvFiles.layoutParams = lp
+        }
+
+        if (files.size >= 4) {
+            pickerBinding.etSearch.visibility = View.VISIBLE
+            pickerBinding.etSearch.doAfterTextChanged { text ->
+                val count = pickerAdapter.filter(text?.toString().orEmpty())
+                pickerBinding.tvFilterEmpty.visibility = if (count == 0) View.VISIBLE else View.GONE
+            }
+        }
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(pickerBinding.root)
+            .setNegativeButton("取消", null)
+            .create()
+        dialogRef = dialog
+        dialog.show()
+    }
+
+    private fun showMultiFilePickerDialog(
+        title: String,
+        emptySelectionHint: String,
+        positiveButtonText: String,
+        files: List<ScannedFile>,
+        allowEmptyConfirm: Boolean,
+        onConfirmed: (List<ScannedFile>) -> Unit
+    ) {
+        val pickerBinding = DialogFilePickerBinding.inflate(LayoutInflater.from(this))
+        pickerBinding.btnToggleAll.visibility = View.VISIBLE
+
+        lateinit var pickerAdapter: FilePickerAdapter
+        fun updateHeader() {
+            val selected = pickerAdapter.getSelectedItems()
+            if (selected.isEmpty()) {
+                pickerBinding.tvPickerSubtitle.text = emptySelectionHint
+            } else {
+                val totalBytes = selected.sumOf { it.sizeBytes }
+                pickerBinding.tvPickerSubtitle.text =
+                    "已勾选 ${selected.size} / ${files.size} 项 · 合计 ${FileUtils.formatSize(totalBytes)}"
+            }
+            pickerBinding.btnToggleAll.text =
+                if (pickerAdapter.areAllFilteredSelected()) "取消全选" else "全选"
+        }
+
+        pickerAdapter = FilePickerAdapter(
+            allItems = files,
+            multiSelect = true,
+            onSelectionChanged = { updateHeader() }
+        )
+
+        updateHeader()
+        pickerBinding.btnToggleAll.setOnClickListener {
+            pickerAdapter.toggleSelectAllFiltered()
+        }
+
+        pickerBinding.rvFiles.layoutManager = LinearLayoutManager(this)
+        pickerBinding.rvFiles.adapter = pickerAdapter
+        if (files.size > 4) {
+            val lp = pickerBinding.rvFiles.layoutParams
+            lp.height = (resources.displayMetrics.heightPixels * 0.55f).toInt()
+            pickerBinding.rvFiles.layoutParams = lp
+        }
+
+        if (files.size >= 4) {
+            pickerBinding.etSearch.visibility = View.VISIBLE
+            pickerBinding.etSearch.doAfterTextChanged { text ->
+                val count = pickerAdapter.filter(text?.toString().orEmpty())
+                pickerBinding.tvFilterEmpty.visibility = if (count == 0) View.VISIBLE else View.GONE
+                updateHeader()
+            }
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(pickerBinding.root)
+            .setPositiveButton(positiveButtonText) { _, _ ->
+                val selected = pickerAdapter.getSelectedItems()
+                if (selected.isEmpty() && !allowEmptyConfirm) {
+                    Toast.makeText(this, "请至少勾选一个文件", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                onConfirmed(selected)
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     // ==================== 诊断错误弹窗与辅助进度弹窗 ====================

@@ -2,6 +2,8 @@ package com.rpagamevault.app.util
 
 import kotlinx.coroutines.CancellationException
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 data class ScannedFile(
@@ -10,7 +12,8 @@ data class ScannedFile(
     val extension: String,
     val sizeBytes: Long,
     val lastModified: Long,
-    val displayParentPath: String
+    val displayParentPath: String,
+    val displayTime: String = ""
 ) {
     fun toListLabel(): String {
         return "$name\n${FileUtils.formatSize(sizeBytes)} · $displayParentPath"
@@ -43,6 +46,7 @@ object FileScanner {
     private class ScanState(
         val visitedDirs: HashSet<String> = HashSet(),
         val found: LinkedHashMap<String, ScannedFile> = LinkedHashMap(),
+        val timeFormat: SimpleDateFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()),
         var scannedDirCount: Int = 0,
         var lastProgressTime: Long = 0L
     )
@@ -163,13 +167,20 @@ object FileScanner {
                 if (ext in extensions && child.isFile) {
                     val absPath = child.absolutePath
                     if (!state.found.containsKey(absPath)) {
+                        val modified = child.lastModified()
+                        val displayTime = if (modified > 0L) {
+                            state.timeFormat.format(Date(modified))
+                        } else {
+                            ""
+                        }
                         state.found[absPath] = ScannedFile(
                             file = child,
                             name = name,
                             extension = ext,
                             sizeBytes = child.length(),
-                            lastModified = child.lastModified(),
-                            displayParentPath = parentDisplayPath
+                            lastModified = modified,
+                            displayParentPath = parentDisplayPath,
+                            displayTime = displayTime
                         )
                     }
                 }

@@ -66,4 +66,5 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
     implementation("com.github.luben:zstd-jni:1.5.6-9@aar")
+    implementation("com.github.junrar:junrar:8.1.2")
 }

@@ -4,10 +4,18 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
+import com.github.junrar.Archive as RarArchive
+import com.github.junrar.exception.RarException
+import com.github.junrar.rarfile.FileHeader as RarFileHeader
+import com.github.junrar.volume.FileVolumeManager
 import kotlinx.coroutines.CancellationException
 import net.lingala.zip4j.ZipFile
 import net.lingala.zip4j.exception.ZipException
 import net.lingala.zip4j.model.FileHeader
+import org.apache.commons.compress.PasswordRequiredException
+import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import org.apache.commons.compress.archivers.sevenz.SevenZMethod
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry as ApacheZipEntry
 import org.apache.commons.compress.archivers.zip.ZipFile as ApacheZipFile
 import org.apache.commons.compress.archivers.zip.ZipMethod as ApacheZipMethod
@@ -15,7 +23,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.FilterOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
@@ -49,7 +59,16 @@ class ArchiveReadException(
 
 enum class ZipEngine {
     ZIP4J,
-    COMMONS_COMPRESS
+    COMMONS_COMPRESS,
+    SEVEN_Z,
+    RAR
+}
+
+enum class DetectedFormat {
+    ZIP,
+    SEVEN_Z,
+    RAR,
+    UNKNOWN
 }
 
 data class ZipEntryRef(
@@ -101,7 +120,8 @@ object GameAnalyzer {
     private data class PreflightInfo(
         val fileSize: Long,
         val magicHex: String,
-        val hasZipMagic: Boolean
+        val hasZipMagic: Boolean,
+        val detectedFormat: DetectedFormat
     )
 
     private data class LoadedHeaders(
@@ -121,18 +141,24 @@ object GameAnalyzer {
         val preflight = preflightCheck(zipFile)
         if (isCancelled()) throw CancellationException("用户取消分析")
 
-        return try {
-            inspectWithZip4j(zipFile, preflight, password, isCancelled)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: ArchiveReadException) {
-            val shouldFallback = e.errorType == ArchiveErrorType.UNSUPPORTED_COMPRESSION ||
-                (e.errorType == ArchiveErrorType.UNKNOWN && preflight.hasZipMagic && password.isNullOrEmpty())
-            if (shouldFallback) {
-                Log.i(TAG, "Zip4j fallback to Commons Compress: ${e.technicalDetail}")
-                inspectWithCommonsCompress(zipFile, preflight, isCancelled)
-            } else {
-                throw e
+        return when (preflight.detectedFormat) {
+            DetectedFormat.SEVEN_Z -> inspectWithSevenZ(zipFile, preflight, password, isCancelled)
+            DetectedFormat.RAR -> inspectWithRar(zipFile, preflight, password, isCancelled)
+            DetectedFormat.ZIP, DetectedFormat.UNKNOWN -> {
+                try {
+                    inspectWithZip4j(zipFile, preflight, password, isCancelled)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ArchiveReadException) {
+                    val shouldFallback = e.errorType == ArchiveErrorType.UNSUPPORTED_COMPRESSION ||
+                        (e.errorType == ArchiveErrorType.UNKNOWN && preflight.hasZipMagic && password.isNullOrEmpty())
+                    if (shouldFallback) {
+                        Log.i(TAG, "Zip4j fallback to Commons Compress: ${e.technicalDetail}")
+                        inspectWithCommonsCompress(zipFile, preflight, isCancelled)
+                    } else {
+                        throw e
+                    }
+                }
             }
         }
     }
@@ -405,6 +431,381 @@ object GameAnalyzer {
             charsetName = null,
             engine = ZipEngine.COMMONS_COMPRESS,
             compressionSummary = compressionSummary
+        )
+    }
+
+    private fun inspectWithSevenZ(
+        archiveFile: File,
+        preflight: PreflightInfo,
+        password: String?,
+        isCancelled: () -> Boolean
+    ): ZipInspectionResult {
+        val hasPassword = !password.isNullOrEmpty()
+        var apkEntry: ZipEntryRef? = null
+        val rpaByLeaf = LinkedHashMap<String, ZipEntryRef>()
+        val notesBuilder = StringBuilder()
+        val methodLabels = LinkedHashSet<String>()
+        var totalBytes = 0L
+        var totalNoteBytes = 0
+        var attemptedTxtCount = 0
+        var anyEncrypted = false
+        var passwordVerified = false
+        var firstEncryptedEntry: SevenZArchiveEntry? = null
+
+        try {
+            openSevenZ(archiveFile, password).use { sevenZ ->
+                var index = 0
+                for (entry in sevenZ.entries) {
+                    if (isCancelled()) throw CancellationException("用户取消分析")
+                    val currentIndex = index++
+                    if (entry.isDirectory) continue
+
+                    val rawName = entry.name.orEmpty()
+                    val normalized = normalizeEntryPath(rawName)
+                    val safeLeaf = extractSafeLeafName(normalized) ?: continue
+                    if (isMacOsJunk(normalized, safeLeaf)) continue
+
+                    val entryEncrypted = entry.contentMethods?.any { it.method == SevenZMethod.AES256SHA256 } == true
+                    if (entryEncrypted) {
+                        anyEncrypted = true
+                        if (firstEncryptedEntry == null) {
+                            firstEncryptedEntry = entry
+                        }
+                    }
+
+                    val lower = safeLeaf.lowercase(Locale.ROOT)
+                    val size = entry.size.coerceAtLeast(0L)
+                    val crc = if (entry.hasCrc) entry.crcValue else -1L
+
+                    when {
+                        lower.endsWith(".apk") -> {
+                            if (apkEntry == null) {
+                                entry.contentMethods?.forEach { cfg ->
+                                    if (cfg.method != SevenZMethod.AES256SHA256) {
+                                        methodLabels.add(cfg.method.name)
+                                    }
+                                }
+                                apkEntry = ZipEntryRef(
+                                    headerIndex = currentIndex,
+                                    rawHeaderName = rawName,
+                                    entryName = normalized,
+                                    safeFileName = safeLeaf,
+                                    uncompressedSize = size,
+                                    crc = crc,
+                                    isEncrypted = entryEncrypted
+                                )
+                                totalBytes = safeAddBytes(totalBytes, size)
+                            }
+                        }
+                        lower.endsWith(".rpa") -> {
+                            entry.contentMethods?.forEach { cfg ->
+                                if (cfg.method != SevenZMethod.AES256SHA256) {
+                                    methodLabels.add(cfg.method.name)
+                                }
+                            }
+                            val existing = rpaByLeaf[safeLeaf]
+                            if (existing == null) {
+                                rpaByLeaf[safeLeaf] = ZipEntryRef(
+                                    headerIndex = currentIndex,
+                                    rawHeaderName = rawName,
+                                    entryName = normalized,
+                                    safeFileName = safeLeaf,
+                                    uncompressedSize = size,
+                                    crc = crc,
+                                    isEncrypted = entryEncrypted
+                                )
+                                totalBytes = safeAddBytes(totalBytes, size)
+                            } else if (size > existing.uncompressedSize) {
+                                totalBytes = safeAddBytes((totalBytes - existing.uncompressedSize).coerceAtLeast(0L), size)
+                                rpaByLeaf[safeLeaf] = ZipEntryRef(
+                                    headerIndex = currentIndex,
+                                    rawHeaderName = rawName,
+                                    entryName = normalized,
+                                    safeFileName = safeLeaf,
+                                    uncompressedSize = size,
+                                    crc = crc,
+                                    isEncrypted = entryEncrypted
+                                )
+                            }
+                        }
+                        lower.endsWith(".txt") &&
+                            size in 1..MAX_SINGLE_NOTE_BYTES &&
+                            totalNoteBytes < MAX_TOTAL_NOTE_BYTES &&
+                            attemptedTxtCount < MAX_TXT_ENTRIES &&
+                            (!entryEncrypted || hasPassword) -> {
+                            attemptedTxtCount++
+                            try {
+                                val remaining = (MAX_TOTAL_NOTE_BYTES - totalNoteBytes)
+                                    .coerceAtMost(MAX_SINGLE_NOTE_BYTES)
+                                val bytes = sevenZ.getInputStream(entry).use {
+                                    readBoundedBytes(it, remaining, isCancelled)
+                                }
+                                if (entryEncrypted) {
+                                    passwordVerified = true
+                                }
+                                if (bytes.isNotEmpty()) {
+                                    totalNoteBytes += bytes.size
+                                    notesBuilder.append(decodeTextBytesSmart(bytes)).append("\n")
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: PasswordRequiredException) {
+                                throw e
+                            } catch (e: Exception) {
+                                if (entryEncrypted && hasPassword) {
+                                    throw e
+                                }
+                                Log.w(TAG, "Skip unreadable txt entry(7z): $safeLeaf (${e.message})")
+                            }
+                        }
+                    }
+                }
+
+                if (anyEncrypted && hasPassword && !passwordVerified) {
+                    val verifyEntry = firstEncryptedEntry
+                    if (verifyEntry != null) {
+                        sevenZ.getInputStream(verifyEntry).use { input ->
+                            val probe = ByteArray(4096)
+                            var totalRead = 0
+                            while (totalRead < probe.size) {
+                                if (isCancelled()) throw CancellationException("用户取消分析")
+                                val n = input.read(probe, 0, probe.size - totalRead)
+                                if (n <= 0) break
+                                totalRead += n
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ArchiveReadException) {
+            throw e
+        } catch (e: PasswordRequiredException) {
+            throw if (!hasPassword) {
+                ArchiveReadException(
+                    errorType = ArchiveErrorType.PASSWORD_REQUIRED,
+                    userMessage = "该 7z 压缩包已加密，请输入解压密码以继续。",
+                    technicalDetail = buildDiag(archiveFile, preflight, "engine=7z, ex=PasswordRequiredException"),
+                    cause = e
+                )
+            } else {
+                ArchiveReadException(
+                    errorType = ArchiveErrorType.WRONG_PASSWORD,
+                    userMessage = "解压密码错误，请核对后重新输入。",
+                    technicalDetail = buildDiag(archiveFile, preflight, "engine=7z, ex=PasswordRequiredException"),
+                    cause = e
+                )
+            }
+        } catch (e: Exception) {
+            throw classifySevenZOrRarError(e, archiveFile, preflight, "7z", hasPassword, anyEncrypted, "读取压缩包目录(7z)")
+        }
+
+        val rpaEntries = rpaByLeaf.values.toList()
+        val noteText = notesBuilder.toString().trim()
+        val guessedName = guessNameFromFiles(apkEntry?.safeFileName, archiveFile.nameWithoutExtension)
+        val guessedPath = detectTargetRelativePath(
+            noteText = noteText,
+            hintFileName = apkEntry?.entryName ?: archiveFile.name,
+            fallbackGameName = guessedName
+        )
+        val summary = if (methodLabels.isEmpty()) "7z" else "7z (${methodLabels.joinToString(" / ")})"
+
+        return ZipInspectionResult(
+            zipFile = archiveFile,
+            apkEntry = apkEntry,
+            rpaEntries = rpaEntries,
+            noteText = noteText,
+            suggestedGameName = guessedName,
+            suggestedRelativePath = guessedPath,
+            totalExtractBytes = totalBytes,
+            isEncrypted = anyEncrypted,
+            charsetName = null,
+            engine = ZipEngine.SEVEN_Z,
+            compressionSummary = summary
+        )
+    }
+
+    private fun inspectWithRar(
+        archiveFile: File,
+        preflight: PreflightInfo,
+        password: String?,
+        isCancelled: () -> Boolean
+    ): ZipInspectionResult {
+        val hasPassword = !password.isNullOrEmpty()
+        var apkEntry: ZipEntryRef? = null
+        val rpaByLeaf = LinkedHashMap<String, ZipEntryRef>()
+        val notesBuilder = StringBuilder()
+        var totalBytes = 0L
+        var totalNoteBytes = 0
+        var attemptedTxtCount = 0
+        var anyEncrypted = false
+        var passwordVerified = false
+        var firstEncryptedHeader: RarFileHeader? = null
+
+        try {
+            openRar(archiveFile, password).use { rar ->
+                if (rar.isEncrypted && !hasPassword) {
+                    throw ArchiveReadException(
+                        errorType = ArchiveErrorType.PASSWORD_REQUIRED,
+                        userMessage = "该 RAR 压缩包已加密，请输入解压密码以继续。",
+                        technicalDetail = buildDiag(archiveFile, preflight, "engine=rar, headerEncrypted=true")
+                    )
+                }
+
+                val headers = rar.fileHeaders ?: emptyList()
+                for ((index, header) in headers.withIndex()) {
+                    if (isCancelled()) throw CancellationException("用户取消分析")
+                    if (header.isDirectory) continue
+
+                    val rawName = header.fileName.orEmpty()
+                    val normalized = normalizeEntryPath(rawName)
+                    val safeLeaf = extractSafeLeafName(normalized) ?: continue
+                    if (isMacOsJunk(normalized, safeLeaf)) continue
+
+                    val entryEncrypted = header.isEncrypted
+                    if (entryEncrypted) {
+                        anyEncrypted = true
+                        if (firstEncryptedHeader == null) {
+                            firstEncryptedHeader = header
+                        }
+                    }
+
+                    val lower = safeLeaf.lowercase(Locale.ROOT)
+                    val size = header.fullUnpackSize.coerceAtLeast(0L)
+
+                    when {
+                        lower.endsWith(".apk") -> {
+                            if (apkEntry == null) {
+                                apkEntry = ZipEntryRef(
+                                    headerIndex = index,
+                                    rawHeaderName = rawName,
+                                    entryName = normalized,
+                                    safeFileName = safeLeaf,
+                                    uncompressedSize = size,
+                                    crc = -1L,
+                                    isEncrypted = entryEncrypted
+                                )
+                                totalBytes = safeAddBytes(totalBytes, size)
+                            }
+                        }
+                        lower.endsWith(".rpa") -> {
+                            val existing = rpaByLeaf[safeLeaf]
+                            if (existing == null) {
+                                rpaByLeaf[safeLeaf] = ZipEntryRef(
+                                    headerIndex = index,
+                                    rawHeaderName = rawName,
+                                    entryName = normalized,
+                                    safeFileName = safeLeaf,
+                                    uncompressedSize = size,
+                                    crc = -1L,
+                                    isEncrypted = entryEncrypted
+                                )
+                                totalBytes = safeAddBytes(totalBytes, size)
+                            } else if (size > existing.uncompressedSize) {
+                                totalBytes = safeAddBytes((totalBytes - existing.uncompressedSize).coerceAtLeast(0L), size)
+                                rpaByLeaf[safeLeaf] = ZipEntryRef(
+                                    headerIndex = index,
+                                    rawHeaderName = rawName,
+                                    entryName = normalized,
+                                    safeFileName = safeLeaf,
+                                    uncompressedSize = size,
+                                    crc = -1L,
+                                    isEncrypted = entryEncrypted
+                                )
+                            }
+                        }
+                        lower.endsWith(".txt") &&
+                            size in 1..MAX_SINGLE_NOTE_BYTES &&
+                            totalNoteBytes < MAX_TOTAL_NOTE_BYTES &&
+                            attemptedTxtCount < MAX_TXT_ENTRIES &&
+                            (!entryEncrypted || hasPassword) -> {
+                            attemptedTxtCount++
+                            try {
+                                val remaining = (MAX_TOTAL_NOTE_BYTES - totalNoteBytes)
+                                    .coerceAtMost(MAX_SINGLE_NOTE_BYTES)
+                                val bounded = ByteArrayOutputStream()
+                                val limitedOut = object : OutputStream() {
+                                    override fun write(b: Int) {
+                                        if (bounded.size() < remaining) {
+                                            bounded.write(b)
+                                        }
+                                    }
+
+                                    override fun write(b: ByteArray, off: Int, len: Int) {
+                                        if (isCancelled()) throw CancellationException("用户取消分析")
+                                        val space = remaining - bounded.size()
+                                        if (space > 0) {
+                                            bounded.write(b, off, minOf(len, space))
+                                        }
+                                    }
+                                }
+                                rar.extractFile(header, limitedOut)
+                                if (entryEncrypted) {
+                                    passwordVerified = true
+                                }
+                                val bytes = bounded.toByteArray()
+                                if (bytes.isNotEmpty()) {
+                                    totalNoteBytes += bytes.size
+                                    notesBuilder.append(decodeTextBytesSmart(bytes)).append("\n")
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                if (entryEncrypted && hasPassword) {
+                                    throw e
+                                }
+                                Log.w(TAG, "Skip unreadable txt entry(rar): $safeLeaf (${e.message})")
+                            }
+                        }
+                    }
+                }
+
+                if (anyEncrypted && hasPassword && !passwordVerified) {
+                    val verifyHeader = firstEncryptedHeader
+                    if (verifyHeader != null) {
+                        rar.getInputStream(verifyHeader).use { input ->
+                            val probe = ByteArray(4096)
+                            var totalRead = 0
+                            while (totalRead < probe.size) {
+                                if (isCancelled()) throw CancellationException("用户取消分析")
+                                val n = input.read(probe, 0, probe.size - totalRead)
+                                if (n <= 0) break
+                                totalRead += n
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ArchiveReadException) {
+            throw e
+        } catch (e: Exception) {
+            throw classifySevenZOrRarError(e, archiveFile, preflight, "RAR", hasPassword, anyEncrypted, "读取压缩包目录(RAR)")
+        }
+
+        val rpaEntries = rpaByLeaf.values.toList()
+        val noteText = notesBuilder.toString().trim()
+        val guessedName = guessNameFromFiles(apkEntry?.safeFileName, archiveFile.nameWithoutExtension)
+        val guessedPath = detectTargetRelativePath(
+            noteText = noteText,
+            hintFileName = apkEntry?.entryName ?: archiveFile.name,
+            fallbackGameName = guessedName
+        )
+
+        return ZipInspectionResult(
+            zipFile = archiveFile,
+            apkEntry = apkEntry,
+            rpaEntries = rpaEntries,
+            noteText = noteText,
+            suggestedGameName = guessedName,
+            suggestedRelativePath = guessedPath,
+            totalExtractBytes = totalBytes,
+            isEncrypted = anyEncrypted,
+            charsetName = null,
+            engine = ZipEngine.RAR,
+            compressionSummary = "RAR"
         )
     }
 
@@ -705,6 +1106,161 @@ object GameAnalyzer {
                             }
                         }
                 }
+                ZipEngine.SEVEN_Z -> {
+                    val orderedTargets = targets.sortedBy { it.first.headerIndex }
+                    val targetByIndex = LinkedHashMap<Int, Pair<ZipEntryRef, File>>()
+                    orderedTargets.forEach { pair -> targetByIndex[pair.first.headerIndex] = pair }
+                    val extractedIndices = HashSet<Int>()
+
+                    openSevenZ(inspection.zipFile, password).use { sevenZ ->
+                        var index = 0
+                        for (entry in sevenZ.entries) {
+                            if (isCancelled()) throw CancellationException("用户取消解压")
+                            val currentIndex = index++
+                            val pair = targetByIndex[currentIndex] ?: continue
+                            val (ref, destFile) = pair
+
+                            if (entry.isDirectory ||
+                                entry.name.orEmpty() != ref.rawHeaderName ||
+                                entry.size.coerceAtLeast(0L) != ref.uncompressedSize
+                            ) {
+                                throw ArchiveReadException(
+                                    errorType = ArchiveErrorType.TRUNCATED_OR_CORRUPTED,
+                                    userMessage = "无法在 7z 压缩包内准确匹配文件：${ref.safeFileName}，文件可能已被修改。",
+                                    technicalDetail = buildDiag(
+                                        inspection.zipFile,
+                                        preflight,
+                                        "engine=7z, mismatchIndex=$currentIndex, expected=${ref.rawHeaderName}, actual=${entry.name}"
+                                    )
+                                )
+                            }
+
+                            val parentDir = destFile.parentFile
+                                ?: throw IOException("无效的目标目录：${destFile.absolutePath}")
+                            parentDir.mkdirs()
+                            val partFile = resolveSafeChildFile(parentDir, "${destFile.name}.$runToken.$currentIndex.part")
+                            if (partFile.exists()) partFile.delete()
+                            stagedEntries.add(partFile to destFile)
+
+                            sevenZ.getInputStream(entry).use { input ->
+                                FileOutputStream(partFile).use { output ->
+                                    var lastReportTime = 0L
+                                    while (true) {
+                                        if (isCancelled()) throw CancellationException("用户取消解压")
+                                        val read = input.read(buffer)
+                                        if (read <= 0) break
+                                        output.write(buffer, 0, read)
+                                        processedBytes += read
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastReportTime >= 150L) {
+                                            lastReportTime = now
+                                            if (declaredTotalBytes > 0L) {
+                                                val pct = ((processedBytes * 100L) / declaredTotalBytes)
+                                                    .toInt()
+                                                    .coerceIn(0, 99)
+                                                onProgress(
+                                                    pct,
+                                                    "正在释放 ${ref.safeFileName} (${FileUtils.formatSize(processedBytes)} / ${FileUtils.formatSize(declaredTotalBytes)})"
+                                                )
+                                            } else {
+                                                onProgress(
+                                                    -1,
+                                                    "正在释放 ${ref.safeFileName} (${FileUtils.formatSize(processedBytes)})"
+                                                )
+                                            }
+                                        }
+                                    }
+                                    output.flush()
+                                }
+                            }
+                            extractedIndices.add(currentIndex)
+                        }
+                    }
+
+                    if (extractedIndices.size != targetByIndex.size) {
+                        val missingRef = targetByIndex.entries.firstOrNull { it.key !in extractedIndices }?.value?.first
+                        throw ArchiveReadException(
+                            errorType = ArchiveErrorType.TRUNCATED_OR_CORRUPTED,
+                            userMessage = "7z 压缩包内缺少文件：${missingRef?.safeFileName ?: "未知文件"}，压缩包可能已损坏。",
+                            technicalDetail = buildDiag(
+                                inspection.zipFile,
+                                preflight,
+                                "engine=7z, extracted=${extractedIndices.size}, expected=${targetByIndex.size}"
+                            )
+                        )
+                    }
+                }
+                ZipEngine.RAR -> {
+                    openRar(inspection.zipFile, password).use { rar ->
+                        val headers = rar.fileHeaders ?: emptyList()
+
+                        for ((idx, pair) in targets.withIndex()) {
+                            val (ref, destFile) = pair
+                            if (isCancelled()) throw CancellationException("用户取消解压")
+
+                            val header = resolveRarHeader(headers, ref)
+                                ?: throw ArchiveReadException(
+                                    errorType = ArchiveErrorType.TRUNCATED_OR_CORRUPTED,
+                                    userMessage = "无法在 RAR 压缩包内定位文件：${ref.safeFileName}，压缩包可能已被修改或损坏。",
+                                    technicalDetail = buildDiag(
+                                        inspection.zipFile,
+                                        preflight,
+                                        "engine=rar, missingHeader=${ref.entryName}"
+                                    )
+                                )
+
+                            val parentDir = destFile.parentFile
+                                ?: throw IOException("无效的目标目录：${destFile.absolutePath}")
+                            parentDir.mkdirs()
+                            val partFile = resolveSafeChildFile(parentDir, "${destFile.name}.$runToken.$idx.part")
+                            if (partFile.exists()) partFile.delete()
+                            stagedEntries.add(partFile to destFile)
+
+                            FileOutputStream(partFile).use { fos ->
+                                val progressOut = object : FilterOutputStream(fos) {
+                                    private var lastReportTime = 0L
+
+                                    override fun write(b: Int) {
+                                        if (isCancelled()) throw CancellationException("用户取消解压")
+                                        out.write(b)
+                                        processedBytes++
+                                        reportIfNeeded()
+                                    }
+
+                                    override fun write(b: ByteArray, off: Int, len: Int) {
+                                        if (isCancelled()) throw CancellationException("用户取消解压")
+                                        out.write(b, off, len)
+                                        processedBytes += len
+                                        reportIfNeeded()
+                                    }
+
+                                    private fun reportIfNeeded() {
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastReportTime >= 150L) {
+                                            lastReportTime = now
+                                            if (declaredTotalBytes > 0L) {
+                                                val pct = ((processedBytes * 100L) / declaredTotalBytes)
+                                                    .toInt()
+                                                    .coerceIn(0, 99)
+                                                onProgress(
+                                                    pct,
+                                                    "正在释放 ${ref.safeFileName} (${FileUtils.formatSize(processedBytes)} / ${FileUtils.formatSize(declaredTotalBytes)})"
+                                                )
+                                            } else {
+                                                onProgress(
+                                                    -1,
+                                                    "正在释放 ${ref.safeFileName} (${FileUtils.formatSize(processedBytes)})"
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                rar.extractFile(header, progressOut)
+                                progressOut.flush()
+                            }
+                        }
+                    }
+                }
             }
 
             if (isCancelled()) throw CancellationException("用户取消解压")
@@ -814,53 +1370,53 @@ object GameAnalyzer {
                     (headerBytes[2] == 0x30.toByte() && headerBytes[3] == 0x30.toByte())
                 )
 
-        val info = PreflightInfo(
-            fileSize = length,
-            magicHex = magicHex,
-            hasZipMagic = hasZipMagic
-        )
-
-        if (readLen >= 6 &&
+        val hasSevenZMagic = readLen >= 6 &&
             headerBytes[0] == 0x37.toByte() &&
             headerBytes[1] == 0x7A.toByte() &&
             headerBytes[2] == 0xBC.toByte() &&
             headerBytes[3] == 0xAF.toByte() &&
             headerBytes[4] == 0x27.toByte() &&
             headerBytes[5] == 0x1C.toByte()
-        ) {
-            throw ArchiveReadException(
-                errorType = ArchiveErrorType.UNSUPPORTED_7Z,
-                userMessage = "检测到该文件实际是 7z 压缩包（仅后缀名为 .zip），目前暂不支持直接解压 7z。\n\n建议：先用 ZArchiver 解压出 APK 和 .rpa 文件，再使用本应用的「导入零散 APK+RPA」完成归位与记账。",
-                technicalDetail = buildDiag(zipFile, info, "detectedFormat=7z")
-            )
-        }
 
-        if (readLen >= 6 &&
+        val hasRarMagic = readLen >= 6 &&
             headerBytes[0] == 0x52.toByte() &&
             headerBytes[1] == 0x61.toByte() &&
             headerBytes[2] == 0x72.toByte() &&
             headerBytes[3] == 0x21.toByte() &&
             headerBytes[4] == 0x1A.toByte() &&
             headerBytes[5] == 0x07.toByte()
-        ) {
-            throw ArchiveReadException(
-                errorType = ArchiveErrorType.UNSUPPORTED_RAR,
-                userMessage = "检测到该文件实际是 RAR 压缩包（仅后缀名为 .zip），目前暂不支持直接解压 RAR。\n\n建议：先用 ZArchiver 解压出 APK 和 .rpa 文件，再使用本应用的「导入零散 APK+RPA」完成归位与记账。",
-                technicalDetail = buildDiag(zipFile, info, "detectedFormat=RAR")
-            )
+
+        val extLower = zipFile.extension.lowercase(Locale.ROOT)
+        val detectedFormat = when {
+            hasSevenZMagic -> DetectedFormat.SEVEN_Z
+            hasRarMagic -> DetectedFormat.RAR
+            hasZipMagic -> DetectedFormat.ZIP
+            extLower == "7z" -> DetectedFormat.SEVEN_Z
+            extLower == "rar" -> DetectedFormat.RAR
+            else -> DetectedFormat.UNKNOWN
         }
+
+        val info = PreflightInfo(
+            fileSize = length,
+            magicHex = magicHex,
+            hasZipMagic = hasZipMagic,
+            detectedFormat = detectedFormat
+        )
 
         val asciiPrefix = String(headerBytes, 0, readLen, Charsets.ISO_8859_1)
             .trimStart()
             .lowercase(Locale.ROOT)
-        if (asciiPrefix.startsWith("<!doc") ||
-            asciiPrefix.startsWith("<html") ||
-            asciiPrefix.startsWith("<?xml") ||
-            asciiPrefix.startsWith("{\"")
+        if (!hasZipMagic && !hasSevenZMagic && !hasRarMagic &&
+            (
+                asciiPrefix.startsWith("<!doc") ||
+                    asciiPrefix.startsWith("<html") ||
+                    asciiPrefix.startsWith("<?xml") ||
+                    asciiPrefix.startsWith("{\"")
+                )
         ) {
             throw ArchiveReadException(
                 errorType = ArchiveErrorType.NOT_A_ZIP_HTML,
-                userMessage = "该文件内容实际是网页或文本（常见于下载链接失效或网盘跳转页），并非真正的 ZIP 压缩包，请重新下载。",
+                userMessage = "该文件内容实际是网页或文本（常见于下载链接失效或网盘跳转页），并非真正的压缩包，请重新下载。",
                 technicalDetail = buildDiag(zipFile, info, "detectedFormat=HTML/Text")
             )
         }
@@ -1035,6 +1591,118 @@ object GameAnalyzer {
         return notesBuilder.toString().trim()
     }
 
+    private fun openSevenZ(file: File, password: String?): SevenZFile {
+        val builder = SevenZFile.builder()
+            .setFile(file)
+            .setMaxMemoryLimitKb(256 * 1024)
+        if (!password.isNullOrEmpty()) {
+            builder.setPassword(password.toCharArray())
+        }
+        return builder.get()
+    }
+
+    private fun openRar(file: File, password: String?): RarArchive {
+        return RarArchive(FileVolumeManager(file), null, password)
+    }
+
+    private fun resolveRarHeader(headers: List<RarFileHeader>, ref: ZipEntryRef): RarFileHeader? {
+        fun matches(header: RarFileHeader): Boolean {
+            return !header.isDirectory &&
+                header.fileName.orEmpty() == ref.rawHeaderName &&
+                header.fullUnpackSize.coerceAtLeast(0L) == ref.uncompressedSize &&
+                header.isEncrypted == ref.isEncrypted
+        }
+
+        val byIndex = headers.getOrNull(ref.headerIndex)
+        if (byIndex != null && matches(byIndex)) {
+            return byIndex
+        }
+        val candidates = headers.filter { matches(it) }
+        return if (candidates.size == 1) candidates.first() else null
+    }
+
+    private fun classifySevenZOrRarError(
+        e: Exception,
+        archiveFile: File,
+        preflight: PreflightInfo,
+        formatLabel: String,
+        hasPassword: Boolean,
+        isEncryptedFlow: Boolean,
+        stage: String
+    ): ArchiveReadException {
+        Log.e(TAG, "$formatLabel error at stage=$stage, file=${archiveFile.name}", e)
+        val rawMsg = e.message.orEmpty()
+        val lower = rawMsg.lowercase(Locale.ROOT)
+        val detail = buildDiag(
+            archiveFile,
+            preflight,
+            "engine=${formatLabel.lowercase(Locale.ROOT)}, stage=$stage, ex=${e.javaClass.simpleName}, msg=$rawMsg"
+        )
+
+        if (e is PasswordRequiredException ||
+            (!hasPassword && (lower.contains("password") || lower.contains("encrypted")))
+        ) {
+            return ArchiveReadException(
+                errorType = ArchiveErrorType.PASSWORD_REQUIRED,
+                userMessage = "该 $formatLabel 压缩包已加密，请输入解压密码以继续。",
+                technicalDetail = detail,
+                cause = e
+            )
+        }
+
+        if (hasPassword && (
+                isEncryptedFlow ||
+                    looksLikeWrongPassword(e) ||
+                    lower.contains("corrupt") ||
+                    lower.contains("password") ||
+                    lower.contains("padding") ||
+                    lower.contains("decrypt") ||
+                    lower.contains("bad")
+                )
+        ) {
+            return ArchiveReadException(
+                errorType = ArchiveErrorType.WRONG_PASSWORD,
+                userMessage = "解压密码错误（或加密校验失败），请核对后重新输入。",
+                technicalDetail = detail,
+                cause = e
+            )
+        }
+
+        if (lower.contains("volume") || lower.contains("part") || lower.contains("split")) {
+            return ArchiveReadException(
+                errorType = ArchiveErrorType.SPLIT_ARCHIVE_INCOMPLETE,
+                userMessage = "该 $formatLabel 文件属于分卷压缩包，但缺少其他分卷文件，请将全部分卷下载到同一目录后再导入。",
+                technicalDetail = detail,
+                cause = e
+            )
+        }
+
+        if (e is SecurityException || lower.contains("eacces") || lower.contains("permission denied")) {
+            return ArchiveReadException(
+                errorType = ArchiveErrorType.PERMISSION_DENIED,
+                userMessage = "系统拒绝访问该文件，请确认已开启「所有文件访问权限」。",
+                technicalDetail = detail,
+                cause = e
+            )
+        }
+
+        if (lower.contains("enospc") || lower.contains("no space left")) {
+            return ArchiveReadException(
+                errorType = ArchiveErrorType.INSUFFICIENT_SPACE,
+                userMessage = "手机存储空间不足，无法继续解压，请清理空间后重试。",
+                technicalDetail = detail,
+                cause = e
+            )
+        }
+
+        return ArchiveReadException(
+            errorType = ArchiveErrorType.TRUNCATED_OR_CORRUPTED,
+            userMessage = "$formatLabel 压缩包读取失败（$stage）：${rawMsg.ifBlank { e.javaClass.simpleName }}\n\n可能文件未下载完整、已损坏，或使用了暂不支持的特殊参数。",
+            technicalDetail = detail,
+            cause = e
+        )
+    }
+
     private fun openZip4j(zipFile: File, charsetName: String?, password: String?): ZipFile {
         val zf = ZipFile(zipFile)
         if (!charsetName.isNullOrBlank()) {
@@ -1101,7 +1769,7 @@ object GameAnalyzer {
             if (encrypted) {
                 throw ArchiveReadException(
                     errorType = ArchiveErrorType.UNSUPPORTED_COMPRESSION,
-                    userMessage = "该压缩包同时使用了加密和扩展压缩算法（$methodLabel），暂不支持直接解密解压。\n\n建议先用 ZArchiver 解压出 APK 和 .rpa，再用「导入零散 APK+RPA」。",
+                    userMessage = "该压缩包同时使用了加密和扩展压缩算法（$methodLabel），暂不支持直接解密解压。\n\n请尝试重新下载标准压缩包，或导出零散 APK/RPA 后导入。",
                     technicalDetail = buildDiag(
                         zipFile,
                         preflight,
@@ -1111,7 +1779,7 @@ object GameAnalyzer {
             } else {
                 throw ArchiveReadException(
                     errorType = ArchiveErrorType.UNSUPPORTED_COMPRESSION,
-                    userMessage = "该 ZIP 内的文件「$safeLeaf」使用了暂不支持的压缩算法（$methodLabel，method=${entry.method}）。\n\n建议先用 ZArchiver 解压出 APK 和 .rpa，再用「导入零散 APK+RPA」。",
+                    userMessage = "该 ZIP 内的文件「$safeLeaf」使用了暂不支持的压缩算法（$methodLabel，method=${entry.method}）。\n\n请尝试重新下载标准压缩包，或导出零散 APK/RPA 后导入。",
                     technicalDetail = buildDiag(
                         zipFile,
                         preflight,
@@ -1178,7 +1846,7 @@ object GameAnalyzer {
         if (!supported) {
             throw ArchiveReadException(
                 errorType = ArchiveErrorType.UNSUPPORTED_COMPRESSION,
-                userMessage = "该 ZIP 内的文件「$safeLeaf」使用了不受支持的压缩算法（$methodName，常见于 Deflate64 / LZMA）。\n\n建议：先用 ZArchiver 解压后再用「导入零散 APK+RPA」。",
+                userMessage = "该 ZIP 内的文件「$safeLeaf」使用了不受支持的压缩算法（$methodName，常见于 Deflate64 / LZMA）。\n\n请尝试重新下载标准压缩包，或导出零散 APK/RPA 后导入。",
                 technicalDetail = buildDiag(zipFile, preflight, "entry=$safeLeaf, method=$methodName")
             )
         }
@@ -1252,7 +1920,7 @@ object GameAnalyzer {
         ) {
             return ArchiveReadException(
                 errorType = ArchiveErrorType.UNSUPPORTED_COMPRESSION,
-                userMessage = "该压缩包使用了暂不支持的压缩或加密方式（例如 Deflate64 / LZMA / Zstd）。\n\n建议：先用 ZArchiver 解压出 APK 和 .rpa，再用「导入零散 APK+RPA」。",
+                userMessage = "该压缩包使用了暂不支持的压缩或加密方式（例如 Deflate64 / LZMA / Zstd）。\n\n请尝试重新下载标准压缩包，或导出零散 APK/RPA 后导入。",
                 technicalDetail = detail,
                 cause = e
             )
@@ -1267,7 +1935,7 @@ object GameAnalyzer {
             val userMsg = if (preflight.hasZipMagic) {
                 "压缩包不完整或已损坏（文件头是 ZIP，但缺少尾部目录索引，常见于浏览器/网盘未下载完整），请重新下载后再导入。"
             } else {
-                "该文件不是标准的 ZIP 压缩包，或已损坏/未下载完整。\n\n如果它是 7z/RAR 改后缀或特殊格式，建议先用 ZArchiver 解压后使用「导入零散 APK+RPA」。"
+                "该文件不是标准的压缩包，或已损坏/未下载完整。\n\n请检查文件是否完整，或重新下载后重试。"
             }
             return ArchiveReadException(
                 errorType = ArchiveErrorType.TRUNCATED_OR_CORRUPTED,
