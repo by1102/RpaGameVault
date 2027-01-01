@@ -9,12 +9,12 @@ import com.rpagamevault.app.R
 import com.rpagamevault.app.databinding.ItemGameBinding
 import com.rpagamevault.app.model.GameRecord
 import com.rpagamevault.app.util.FileUtils
-import java.io.File
 
 data class GameUiItem(
     val record: GameRecord,
     val isInstalled: Boolean,
-    val dataSizeBytes: Long
+    val dataSizeBytes: Long,
+    val hasCachedApk: Boolean
 )
 
 class GameAdapter(
@@ -68,8 +68,7 @@ class GameAdapter(
 
             binding.tvDataSize.text = "外置数据占用: ${FileUtils.formatSize(item.dataSizeBytes)}"
 
-            val hasCachedApk = rec.tempApkPath.isNotBlank() && File(rec.tempApkPath).exists()
-            binding.btnReinstall.visibility = if (hasCachedApk) View.VISIBLE else View.GONE
+            binding.btnReinstall.visibility = if (item.hasCachedApk) View.VISIBLE else View.GONE
             binding.btnLaunch.isEnabled = item.isInstalled
 
             binding.btnLaunch.setOnClickListener { onLaunch(item) }

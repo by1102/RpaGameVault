@@ -1,6 +1,9 @@
 package com.rpagamevault.app
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -8,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowManager
@@ -23,25 +27,37 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.rpagamevault.app.data.LedgerRepository
 import com.rpagamevault.app.databinding.ActivityMainBinding
 import com.rpagamevault.app.databinding.DialogInstallConfigBinding
+import com.rpagamevault.app.databinding.DialogPasswordBinding
 import com.rpagamevault.app.databinding.DialogProgressBinding
 import com.rpagamevault.app.model.GameRecord
 import com.rpagamevault.app.ui.GameAdapter
 import com.rpagamevault.app.ui.GameUiItem
+import com.rpagamevault.app.util.ApkMeta
+import com.rpagamevault.app.util.ArchiveErrorType
+import com.rpagamevault.app.util.ArchiveReadException
 import com.rpagamevault.app.util.FileScanner
 import com.rpagamevault.app.util.FileUtils
 import com.rpagamevault.app.util.GameAnalyzer
+import com.rpagamevault.app.util.ScannedFile
 import com.rpagamevault.app.util.ZipInspectionResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var repository: LedgerRepository
     private lateinit var adapter: GameAdapter
+
+    private var isOperationBusy = false
+    private var activeOperationJob: Job? = null
 
     private val apkCacheDir: File
         get() = File(filesDir, "cached_apks").apply { mkdirs() }
@@ -72,6 +88,25 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         updatePermissionCard()
         refreshGameList()
+    }
+
+    private fun setActionButtonsEnabled(enabled: Boolean) {
+        binding.btnImportZip.isEnabled = enabled
+        binding.btnImportLoose.isEnabled = enabled
+        binding.btnScanResiduals.isEnabled = enabled
+    }
+
+    private fun beginBusyOperation(): Boolean {
+        if (isOperationBusy) return false
+        isOperationBusy = true
+        setActionButtonsEnabled(false)
+        return true
+    }
+
+    private fun endBusyOperation() {
+        isOperationBusy = false
+        activeOperationJob = null
+        setActionButtonsEnabled(true)
     }
 
     private fun hasStoragePermission(): Boolean {
@@ -151,10 +186,12 @@ class MainActivity : AppCompatActivity() {
                     val dataSize = if (record.dataDirPath.isNotBlank()) {
                         FileUtils.calculateSize(File(record.dataDirPath))
                     } else 0L
-                    GameUiItem(record, installed, dataSize)
+                    val hasCachedApk = record.tempApkPath.isNotBlank() && File(record.tempApkPath).exists()
+                    GameUiItem(record, installed, dataSize, hasCachedApk)
                 }
             }
 
+            if (isFinishing || isDestroyed) return@launch
             adapter.submitList(uiItems)
             binding.emptyView.visibility = if (uiItems.isEmpty()) View.VISIBLE else View.GONE
 
@@ -167,48 +204,128 @@ class MainActivity : AppCompatActivity() {
 
     private fun startZipImportFlow() {
         if (!ensurePermissionsReady()) return
+        if (!beginBusyOperation()) return
 
-        lifecycleScope.launch {
-            val zips = withContext(Dispatchers.IO) {
-                FileScanner.scanByExtensions(setOf("zip"))
+        val cancelled = AtomicBoolean(false)
+        val progressUi = showProgressDialog(
+            title = "正在扫描下载目录中的 ZIP...",
+            initialDetail = "正在检索常见下载目录..."
+        ) {
+            cancelled.set(true)
+            activeOperationJob?.cancel()
+        }
+
+        activeOperationJob = lifecycleScope.launch {
+            val scanResult = try {
+                withContext(Dispatchers.IO) {
+                    val zips = FileScanner.scanByExtensions(
+                        extensions = setOf("zip"),
+                        shouldContinue = { !cancelled.get() && isActive }
+                    ) { dirs, matched ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                progressUi.binding.tvProgressDetail.text =
+                                    "已扫描 $dirs 个目录 · 发现 $matched 个 ZIP"
+                            }
+                        }
+                    }
+                    val labels = zips.map { it.toListLabel() }.toTypedArray()
+                    zips to labels
+                }
+            } catch (e: CancellationException) {
+                return@launch
+            } catch (e: Exception) {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@MainActivity, "扫描目录失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            } finally {
+                safeDismiss(progressUi.dialog)
+                endBusyOperation()
             }
 
+            if (cancelled.get() || isFinishing || isDestroyed) return@launch
+
+            val (zips, labels) = scanResult
             if (zips.isEmpty()) {
                 Toast.makeText(
                     this@MainActivity,
-                    "在 Download 及常见浏览器下载目录中未找到 .zip 文件",
+                    "在 Download、Quark、BaiduNetdisk 等常见下载目录中未找到 .zip 文件",
                     Toast.LENGTH_LONG
                 ).show()
                 return@launch
             }
 
-            val labels = zips.map { file ->
-                "${file.name}\n${FileUtils.formatSize(file.length())} · ${FileUtils.toDisplayRelativePath(file.parent ?: "")}"
-            }.toTypedArray()
-
             MaterialAlertDialogBuilder(this@MainActivity)
-                .setTitle("选择要安装的游戏 ZIP 包")
+                .setTitle("选择要安装的游戏 ZIP 包（共 ${zips.size} 个）")
                 .setItems(labels) { _, which ->
-                    inspectAndConfirmZip(zips[which])
+                    inspectAndConfirmZip(zips[which].file)
                 }
                 .setNegativeButton("取消", null)
                 .show()
         }
     }
 
-    private fun inspectAndConfirmZip(zipFile: File) {
-        val progressUi = showProgressDialog("正在分析压缩包结构...")
-        lifecycleScope.launch {
-            val inspection = try {
-                withContext(Dispatchers.IO) { GameAnalyzer.inspectZip(zipFile) }
+    private fun inspectAndConfirmZip(zipFile: File, password: String? = null) {
+        if (!beginBusyOperation()) return
+
+        val cancelled = AtomicBoolean(false)
+        val progressUi = showProgressDialog(
+            title = if (password.isNullOrEmpty()) "正在分析压缩包结构..." else "正在验证密码并读取说明...",
+            initialDetail = zipFile.name
+        ) {
+            cancelled.set(true)
+            activeOperationJob?.cancel()
+        }
+
+        activeOperationJob = lifecycleScope.launch {
+            var inspection: ZipInspectionResult? = null
+            var archiveError: ArchiveReadException? = null
+            var genericError: Exception? = null
+
+            try {
+                inspection = withContext(Dispatchers.IO) {
+                    GameAnalyzer.inspectZip(
+                        zipFile = zipFile,
+                        password = password,
+                        isCancelled = { cancelled.get() || !isActive }
+                    )
+                }
+            } catch (e: CancellationException) {
+                return@launch
+            } catch (e: ArchiveReadException) {
+                archiveError = e
             } catch (e: Exception) {
-                progressUi.dialog.dismiss()
-                Toast.makeText(this@MainActivity, "压缩包读取失败：${e.message}", Toast.LENGTH_LONG).show()
+                genericError = e
+            } finally {
+                safeDismiss(progressUi.dialog)
+                endBusyOperation()
+            }
+
+            if (cancelled.get() || isFinishing || isDestroyed) return@launch
+
+            archiveError?.let { e ->
+                if (e.errorType == ArchiveErrorType.WRONG_PASSWORD) {
+                    Toast.makeText(this@MainActivity, "解压密码错误，请重新输入", Toast.LENGTH_SHORT).show()
+                    promptZipPassword(zipFile, errorHint = e.userMessage)
+                } else {
+                    showArchiveErrorDialog("压缩包读取失败", e.userMessage, e.technicalDetail)
+                }
                 return@launch
             }
-            progressUi.dialog.dismiss()
 
-            if (inspection.apkEntryName == null && inspection.rpaEntryNames.isEmpty()) {
+            genericError?.let { e ->
+                showArchiveErrorDialog(
+                    title = "压缩包读取失败",
+                    userMessage = e.message?.ifBlank { e.javaClass.simpleName } ?: e.javaClass.simpleName,
+                    technicalDetail = "file=${zipFile.name}, ex=${e.javaClass.name}, msg=${e.message}"
+                )
+                return@launch
+            }
+
+            val result = inspection ?: return@launch
+
+            if (result.apkEntry == null && result.rpaEntries.isEmpty()) {
                 MaterialAlertDialogBuilder(this@MainActivity)
                     .setTitle("未识别到安卓游戏文件")
                     .setMessage("该压缩包里没有找到 .apk 或 .rpa 文件。\n请确认它不是电脑版（.exe）或纯语言补丁包。")
@@ -217,29 +334,76 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
 
-            showZipConfirmDialog(inspection)
+            if (result.isEncrypted && password.isNullOrEmpty()) {
+                promptZipPassword(zipFile, errorHint = null)
+                return@launch
+            }
+
+            showZipConfirmDialog(result, password)
         }
     }
 
-    private fun showZipConfirmDialog(inspection: ZipInspectionResult) {
+    private fun promptZipPassword(zipFile: File, errorHint: String?) {
+        val passwordBinding = DialogPasswordBinding.inflate(LayoutInflater.from(this))
+        passwordBinding.tvPasswordHint.text = errorHint
+            ?: "压缩包「${zipFile.name}」已加密，请输入解压密码以继续。"
+
+        passwordBinding.cbShowPassword.setOnCheckedChangeListener { _, isChecked ->
+            val cursor = passwordBinding.etPassword.selectionEnd.coerceAtLeast(0)
+            passwordBinding.etPassword.inputType = if (isChecked) {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            } else {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            val safeCursor = cursor.coerceAtMost(passwordBinding.etPassword.text.length)
+            passwordBinding.etPassword.setSelection(safeCursor)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("需要解压密码")
+            .setView(passwordBinding.root)
+            .setPositiveButton("确定") { _, _ ->
+                val entered = passwordBinding.etPassword.text.toString()
+                if (entered.isEmpty()) {
+                    Toast.makeText(this, "密码不能为空", Toast.LENGTH_SHORT).show()
+                    promptZipPassword(zipFile, errorHint = "请输入有效的解压密码。")
+                } else {
+                    inspectAndConfirmZip(zipFile, entered)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showZipConfirmDialog(inspection: ZipInspectionResult, password: String?) {
         val dialogBinding = DialogInstallConfigBinding.inflate(LayoutInflater.from(this))
 
-        val apkLabel = inspection.apkEntryName?.substringAfterLast('/') ?: "未检测到 APK"
-        val rpaLabel = if (inspection.rpaEntryNames.isEmpty()) {
+        val apkLabel = inspection.apkEntry?.safeFileName ?: "未检测到 APK"
+        val rpaLabel = if (inspection.rpaEntries.isEmpty()) {
             "无外置 .rpa（单 APK 直装版）"
         } else {
-            inspection.rpaEntryNames.joinToString(", ") { it.substringAfterLast('/') }
+            inspection.rpaEntries.joinToString(", ") { it.safeFileName }
         }
 
         dialogBinding.tvDetectedInfo.text = buildString {
             append("源文件：${inspection.zipFile.name}\n")
             append("安装包：$apkLabel\n")
             append("数据包：$rpaLabel\n")
-            append("预计释放：${FileUtils.formatSize(inspection.totalExtractBytes)}")
+            if (inspection.totalExtractBytes > 0L) {
+                append("预计释放：${FileUtils.formatSize(inspection.totalExtractBytes)}")
+            } else {
+                append("预计释放：未知大小")
+            }
+            if (inspection.isEncrypted) {
+                append("\n加密状态：已加密（密码已校验）")
+            }
+            if (!inspection.charsetName.isNullOrBlank()) {
+                append("\n文件名编码：${inspection.charsetName}")
+            }
         }
         dialogBinding.etGameName.setText(inspection.suggestedGameName)
 
-        if (inspection.rpaEntryNames.isEmpty()) {
+        if (inspection.rpaEntries.isEmpty()) {
             dialogBinding.etTargetPath.setText("")
             dialogBinding.etTargetPath.isEnabled = false
             dialogBinding.tvNoteHint.text = "单 APK 游戏，无需配置外置数据路径。"
@@ -259,8 +423,9 @@ class MainActivity : AppCompatActivity() {
                 val gameName = dialogBinding.etGameName.text.toString().trim()
                     .ifBlank { inspection.suggestedGameName }
                 val relativePath = dialogBinding.etTargetPath.text.toString().trim()
+                    .ifBlank { if (inspection.rpaEntries.isNotEmpty()) inspection.suggestedRelativePath else "" }
                 val deleteSource = dialogBinding.cbDeleteSource.isChecked
-                executeZipInstall(inspection, gameName, relativePath, deleteSource)
+                executeZipInstall(inspection, gameName, relativePath, deleteSource, password)
             }
             .setNegativeButton("取消", null)
             .show()
@@ -270,14 +435,24 @@ class MainActivity : AppCompatActivity() {
         inspection: ZipInspectionResult,
         gameName: String,
         relativeDataPath: String,
-        deleteSourceZip: Boolean
+        deleteSourceZip: Boolean,
+        password: String?
     ) {
-        val progressUi = showProgressDialog("正在解压，请保持屏幕常亮...")
+        if (!beginBusyOperation()) return
+
+        val cancelled = AtomicBoolean(false)
+        val progressUi = showProgressDialog(
+            title = "正在解压，请保持屏幕常亮...",
+            initialDetail = "准备写入文件..."
+        ) {
+            cancelled.set(true)
+            activeOperationJob?.cancel()
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        lifecycleScope.launch {
+        activeOperationJob = lifecycleScope.launch {
             try {
-                val targetDir = if (relativeDataPath.isNotBlank() && inspection.rpaEntryNames.isNotEmpty()) {
+                val targetDir = if (relativeDataPath.isNotBlank() && inspection.rpaEntries.isNotEmpty()) {
                     FileUtils.resolveRelativePath(relativeDataPath)
                 } else null
 
@@ -285,12 +460,21 @@ class MainActivity : AppCompatActivity() {
                     GameAnalyzer.extractFromZip(
                         inspection = inspection,
                         targetDataDir = targetDir ?: apkCacheDir,
-                        apkCacheDir = apkCacheDir
+                        apkCacheDir = apkCacheDir,
+                        password = password,
+                        isCancelled = { cancelled.get() || !isActive }
                     ) { percent, status ->
                         runOnUiThread {
-                            progressUi.binding.progressBar.isIndeterminate = false
-                            progressUi.binding.progressBar.progress = percent
-                            progressUi.binding.tvProgressDetail.text = "$percent% · $status"
+                            if (!isFinishing && !isDestroyed) {
+                                if (percent < 0) {
+                                    progressUi.binding.progressBar.isIndeterminate = true
+                                    progressUi.binding.tvProgressDetail.text = status
+                                } else {
+                                    progressUi.binding.progressBar.isIndeterminate = false
+                                    progressUi.binding.progressBar.progress = percent
+                                    progressUi.binding.tvProgressDetail.text = "$percent% · $status"
+                                }
+                            }
                         }
                     }
                 }
@@ -317,28 +501,49 @@ class MainActivity : AppCompatActivity() {
                 )
                 withContext(Dispatchers.IO) { repository.upsert(record) }
 
-                progressUi.dialog.dismiss()
+                safeDismiss(progressUi.dialog)
                 refreshGameList()
 
-                if (extractedApk != null && extractedApk.exists()) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "数据包已归位，正在拉起安装 APK（装完请先打开一次授予存储权限）",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    triggerApkInstall(extractedApk)
-                } else {
-                    Toast.makeText(this@MainActivity, "数据包已归位并记账完成", Toast.LENGTH_LONG).show()
+                if (!isFinishing && !isDestroyed) {
+                    if (extractedApk != null && extractedApk.exists()) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "数据包已归位，正在拉起安装 APK（装完请先打开一次授予存储权限）",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        triggerApkInstall(extractedApk)
+                    } else {
+                        Toast.makeText(this@MainActivity, "数据包已归位并记账完成", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: CancellationException) {
+                safeDismiss(progressUi.dialog)
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@MainActivity, "已取消解压，临时文件已清理", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: ArchiveReadException) {
+                safeDismiss(progressUi.dialog)
+                if (!isFinishing && !isDestroyed) {
+                    if (e.errorType == ArchiveErrorType.WRONG_PASSWORD) {
+                        Toast.makeText(this@MainActivity, "解压密码错误，请重新输入", Toast.LENGTH_SHORT).show()
+                        promptZipPassword(inspection.zipFile, errorHint = e.userMessage)
+                    } else {
+                        showArchiveErrorDialog("安装过程出错", e.userMessage, e.technicalDetail)
+                    }
                 }
             } catch (e: Exception) {
-                progressUi.dialog.dismiss()
-                MaterialAlertDialogBuilder(this@MainActivity)
-                    .setTitle("安装过程出错")
-                    .setMessage(e.message ?: "解压失败，请检查手机剩余空间是否足够。")
-                    .setPositiveButton("确定", null)
-                    .show()
+                safeDismiss(progressUi.dialog)
+                if (!isFinishing && !isDestroyed) {
+                    showArchiveErrorDialog(
+                        title = "安装过程出错",
+                        userMessage = e.message ?: "解压失败，请检查手机剩余空间是否足够。",
+                        technicalDetail = "file=${inspection.zipFile.name}, ex=${e.javaClass.name}, msg=${e.message}"
+                    )
+                }
             } finally {
+                safeDismiss(progressUi.dialog)
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                endBusyOperation()
             }
         }
     }
@@ -347,32 +552,68 @@ class MainActivity : AppCompatActivity() {
 
     private fun startLooseFilesImportFlow() {
         if (!ensurePermissionsReady()) return
+        if (!beginBusyOperation()) return
 
-        lifecycleScope.launch {
-            val apks = withContext(Dispatchers.IO) { FileScanner.scanByExtensions(setOf("apk")) }
-            val rpas = withContext(Dispatchers.IO) { FileScanner.scanByExtensions(setOf("rpa")) }
+        val cancelled = AtomicBoolean(false)
+        val progressUi = showProgressDialog(
+            title = "正在扫描下载目录中的 APK 和 RPA...",
+            initialDetail = "正在检索常见下载目录..."
+        ) {
+            cancelled.set(true)
+            activeOperationJob?.cancel()
+        }
 
-            if (apks.isEmpty()) {
+        activeOperationJob = lifecycleScope.launch {
+            val scanBundle = try {
+                withContext(Dispatchers.IO) {
+                    val matched = FileScanner.scanByExtensions(
+                        extensions = setOf("apk", "rpa"),
+                        shouldContinue = { !cancelled.get() && isActive }
+                    ) { dirs, count ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                progressUi.binding.tvProgressDetail.text =
+                                    "已扫描 $dirs 个目录 · 发现 $count 个候选文件"
+                            }
+                        }
+                    }
+                    val apks = matched.filter { it.extension == "apk" }
+                    val rpas = matched.filter { it.extension == "rpa" }
+                    val apkLabels = apks.map { it.toListLabel() }.toTypedArray()
+                    val rpaLabels = rpas.map { it.toCompactLabel() }.toTypedArray()
+                    LooseScanBundle(apks, rpas, apkLabels, rpaLabels)
+                }
+            } catch (e: CancellationException) {
+                return@launch
+            } catch (e: Exception) {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@MainActivity, "扫描目录失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            } finally {
+                safeDismiss(progressUi.dialog)
+                endBusyOperation()
+            }
+
+            if (cancelled.get() || isFinishing || isDestroyed) return@launch
+
+            if (scanBundle.apks.isEmpty()) {
                 Toast.makeText(
                     this@MainActivity,
-                    "未在下载目录中找到 .apk 文件，请先下载游戏启动器 APK",
+                    "未在常见下载目录中找到 .apk 文件，请先下载游戏启动器 APK",
                     Toast.LENGTH_LONG
                 ).show()
                 return@launch
             }
 
-            val apkLabels = apks.map {
-                "${it.name}\n${FileUtils.formatSize(it.length())} · ${FileUtils.toDisplayRelativePath(it.parent ?: "")}"
-            }.toTypedArray()
-
             MaterialAlertDialogBuilder(this@MainActivity)
-                .setTitle("第 1 步：选择游戏 APK 安装包")
-                .setItems(apkLabels) { _, which ->
-                    val chosenApk = apks[which]
-                    if (rpas.isEmpty()) {
-                        showLooseConfirmDialog(chosenApk, emptyList())
+                .setTitle("第 1 步：选择游戏 APK 安装包（共 ${scanBundle.apks.size} 个）")
+                .setItems(scanBundle.apkLabels) { _, which ->
+                    val chosenApk = scanBundle.apks[which].file
+                    if (scanBundle.rpas.isEmpty()) {
+                        prepareLooseConfirmDialog(chosenApk, emptyList())
                     } else {
-                        pickRpaFilesForLooseImport(chosenApk, rpas)
+                        pickRpaFilesForLooseImport(chosenApk, scanBundle.rpas, scanBundle.rpaLabels)
                     }
                 }
                 .setNegativeButton("取消", null)
@@ -380,11 +621,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun pickRpaFilesForLooseImport(chosenApk: File, rpas: List<File>) {
+    private data class LooseScanBundle(
+        val apks: List<ScannedFile>,
+        val rpas: List<ScannedFile>,
+        val apkLabels: Array<String>,
+        val rpaLabels: Array<String>
+    )
+
+    private fun pickRpaFilesForLooseImport(
+        chosenApk: File,
+        rpas: List<ScannedFile>,
+        rpaLabels: Array<String>
+    ) {
         val checked = BooleanArray(rpas.size) { false }
-        val rpaLabels = rpas.map {
-            "${it.name} (${FileUtils.formatSize(it.length())})"
-        }.toTypedArray()
 
         MaterialAlertDialogBuilder(this)
             .setTitle("第 2 步：勾选配套的 .rpa 数据包（没有可直接点下一步）")
@@ -392,21 +641,55 @@ class MainActivity : AppCompatActivity() {
                 checked[index] = isChecked
             }
             .setPositiveButton("下一步") { _, _ ->
-                val selectedRpas = rpas.filterIndexed { index, _ -> checked[index] }
-                showLooseConfirmDialog(chosenApk, selectedRpas)
+                val selectedRpas = rpas.filterIndexed { index, _ -> checked[index] }.map { it.file }
+                prepareLooseConfirmDialog(chosenApk, selectedRpas)
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun showLooseConfirmDialog(apkFile: File, rpaFiles: List<File>) {
-        val apkMeta = GameAnalyzer.readApkMeta(this, apkFile)
-        val suggestedPath = GameAnalyzer.detectTargetRelativePath(
-            noteText = "",
-            hintFileName = "${apkFile.name} ${apkMeta.packageName}",
-            fallbackGameName = apkMeta.appName
+    private fun prepareLooseConfirmDialog(apkFile: File, rpaFiles: List<File>) {
+        if (!beginBusyOperation()) return
+
+        val progressUi = showProgressDialog(
+            title = "正在读取 APK 信息...",
+            initialDetail = apkFile.name
         )
 
+        activeOperationJob = lifecycleScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    val apkMeta = GameAnalyzer.readApkMeta(this@MainActivity, apkFile)
+                    val suggestedPath = GameAnalyzer.detectTargetRelativePath(
+                        noteText = "",
+                        hintFileName = "${apkFile.name} ${apkMeta.packageName}",
+                        fallbackGameName = apkMeta.appName
+                    )
+                    apkMeta to suggestedPath
+                }
+            } catch (e: CancellationException) {
+                return@launch
+            } catch (e: Exception) {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@MainActivity, "读取 APK 信息失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            } finally {
+                safeDismiss(progressUi.dialog)
+                endBusyOperation()
+            }
+
+            if (isFinishing || isDestroyed) return@launch
+            showLooseConfirmDialog(apkFile, rpaFiles, result.first, result.second)
+        }
+    }
+
+    private fun showLooseConfirmDialog(
+        apkFile: File,
+        rpaFiles: List<File>,
+        apkMeta: ApkMeta,
+        suggestedPath: String
+    ) {
         val dialogBinding = DialogInstallConfigBinding.inflate(LayoutInflater.from(this))
         dialogBinding.tvDetectedInfo.text = buildString {
             append("APK 文件：${apkFile.name}\n")
@@ -432,6 +715,7 @@ class MainActivity : AppCompatActivity() {
                 val gameName = dialogBinding.etGameName.text.toString().trim()
                     .ifBlank { apkMeta.appName }
                 val relativePath = dialogBinding.etTargetPath.text.toString().trim()
+                    .ifBlank { if (rpaFiles.isNotEmpty()) suggestedPath else "" }
                 val deleteOriginalApk = dialogBinding.cbDeleteSource.isChecked
                 executeLooseInstall(apkFile, rpaFiles, apkMeta.packageName, gameName, relativePath, deleteOriginalApk)
             }
@@ -447,10 +731,12 @@ class MainActivity : AppCompatActivity() {
         relativeDataPath: String,
         deleteOriginalApk: Boolean
     ) {
+        if (!beginBusyOperation()) return
+
         val progressUi = showProgressDialog("正在移动数据包...")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        lifecycleScope.launch {
+        activeOperationJob = lifecycleScope.launch {
             try {
                 val targetDir = if (rpaFiles.isNotEmpty() && relativeDataPath.isNotBlank()) {
                     FileUtils.resolveRelativePath(relativeDataPath).apply { mkdirs() }
@@ -461,12 +747,14 @@ class MainActivity : AppCompatActivity() {
                         rpaFiles.forEachIndexed { idx, rpa ->
                             val dst = File(targetDir, rpa.name)
                             FileUtils.moveOrCopyFile(rpa, dst) { copied, total ->
-                                val pct = if (total > 0) ((copied * 100L) / total).toInt() else 100
+                                val pct = if (total > 0) ((copied * 100L) / total).toInt().coerceIn(0, 100) else 100
                                 runOnUiThread {
-                                    progressUi.binding.progressBar.isIndeterminate = false
-                                    progressUi.binding.progressBar.progress = pct
-                                    progressUi.binding.tvProgressDetail.text =
-                                        "移动数据包 (${idx + 1}/${rpaFiles.size}) ${rpa.name}"
+                                    if (!isFinishing && !isDestroyed) {
+                                        progressUi.binding.progressBar.isIndeterminate = false
+                                        progressUi.binding.progressBar.progress = pct
+                                        progressUi.binding.tvProgressDetail.text =
+                                            "移动数据包 (${idx + 1}/${rpaFiles.size}) ${rpa.name}"
+                                    }
                                 }
                             }
                         }
@@ -489,14 +777,22 @@ class MainActivity : AppCompatActivity() {
                 )
                 withContext(Dispatchers.IO) { repository.upsert(record) }
 
-                progressUi.dialog.dismiss()
+                safeDismiss(progressUi.dialog)
                 refreshGameList()
-                triggerApkInstall(cachedApk)
+                if (!isFinishing && !isDestroyed) {
+                    triggerApkInstall(cachedApk)
+                }
+            } catch (e: CancellationException) {
+                return@launch
             } catch (e: Exception) {
-                progressUi.dialog.dismiss()
-                Toast.makeText(this@MainActivity, "操作失败：${e.message}", Toast.LENGTH_LONG).show()
+                safeDismiss(progressUi.dialog)
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@MainActivity, "操作失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
             } finally {
+                safeDismiss(progressUi.dialog)
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                endBusyOperation()
             }
         }
     }
@@ -599,21 +895,55 @@ class MainActivity : AppCompatActivity() {
             requestStoragePermission()
             return
         }
+        if (!beginBusyOperation()) return
 
-        lifecycleScope.launch {
-            val largeFiles = withContext(Dispatchers.IO) {
-                FileScanner.scanResidualLargeFiles(minBytes = 50L * 1024L * 1024L)
+        val cancelled = AtomicBoolean(false)
+        val progressUi = showProgressDialog(
+            title = "正在扫描大文件残留...",
+            initialDetail = "正在检索常见下载目录..."
+        ) {
+            cancelled.set(true)
+            activeOperationJob?.cancel()
+        }
+
+        activeOperationJob = lifecycleScope.launch {
+            val scanResult = try {
+                withContext(Dispatchers.IO) {
+                    val largeFiles = FileScanner.scanResidualLargeFiles(
+                        minBytes = 50L * 1024L * 1024L,
+                        shouldContinue = { !cancelled.get() && isActive }
+                    ) { dirs, count ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                progressUi.binding.tvProgressDetail.text =
+                                    "已扫描 $dirs 个目录 · 检索到 $count 个候选"
+                            }
+                        }
+                    }
+                    val labels = largeFiles.map { it.toCompactLabel() }.toTypedArray()
+                    largeFiles to labels
+                }
+            } catch (e: CancellationException) {
+                return@launch
+            } catch (e: Exception) {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@MainActivity, "扫描残留失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            } finally {
+                safeDismiss(progressUi.dialog)
+                endBusyOperation()
             }
 
+            if (cancelled.get() || isFinishing || isDestroyed) return@launch
+
+            val (largeFiles, labels) = scanResult
             if (largeFiles.isEmpty()) {
                 Toast.makeText(this@MainActivity, "下载目录很干净，没有超过 50MB 的游戏安装包残留", Toast.LENGTH_SHORT).show()
                 return@launch
             }
 
             val checked = BooleanArray(largeFiles.size) { false }
-            val labels = largeFiles.map {
-                "${it.name} (${FileUtils.formatSize(it.length())})"
-            }.toTypedArray()
 
             MaterialAlertDialogBuilder(this@MainActivity)
                 .setTitle("清理下载目录大文件残留（>50MB）")
@@ -626,9 +956,8 @@ class MainActivity : AppCompatActivity() {
                     lifecycleScope.launch {
                         val freed = withContext(Dispatchers.IO) {
                             var sum = 0L
-                            toDelete.forEach { file ->
-                                val len = file.length()
-                                if (file.delete()) sum += len
+                            toDelete.forEach { item ->
+                                if (item.file.delete()) sum += item.sizeBytes
                             }
                             sum
                         }
@@ -644,22 +973,71 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== 辅助进度弹窗 ====================
+    // ==================== 诊断错误弹窗与辅助进度弹窗 ====================
+
+    private fun showArchiveErrorDialog(
+        title: String,
+        userMessage: String,
+        technicalDetail: String
+    ) {
+        val fullMessage = buildString {
+            append(userMessage)
+            if (technicalDetail.isNotBlank()) {
+                append("\n\n—— 技术诊断 ——\n")
+                append(technicalDetail)
+            }
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setMessage(fullMessage)
+            .setNeutralButton("复制错误详情") { _, _ ->
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("RpaGameVault Error", fullMessage))
+                Toast.makeText(this, "已复制错误详情", Toast.LENGTH_SHORT).show()
+            }
+            .setPositiveButton("知道了", null)
+            .show()
+    }
 
     private data class ProgressUi(
         val dialog: AlertDialog,
         val binding: DialogProgressBinding
     )
 
-    private fun showProgressDialog(title: String): ProgressUi {
+    private fun showProgressDialog(
+        title: String,
+        initialDetail: String = "准备中...",
+        onCancel: (() -> Unit)? = null
+    ): ProgressUi {
         val progressBinding = DialogProgressBinding.inflate(LayoutInflater.from(this))
         progressBinding.tvProgressTitle.text = title
+        progressBinding.tvProgressDetail.text = initialDetail
         progressBinding.progressBar.isIndeterminate = true
-        val dialog = MaterialAlertDialogBuilder(this)
+
+        val builder = MaterialAlertDialogBuilder(this)
             .setView(progressBinding.root)
-            .setCancelable(false)
-            .create()
+            .setCancelable(onCancel != null)
+
+        if (onCancel != null) {
+            builder.setNegativeButton("取消") { _, _ -> onCancel() }
+            builder.setOnCancelListener { onCancel() }
+        }
+
+        val dialog = builder.create()
+        if (onCancel != null) {
+            dialog.setCanceledOnTouchOutside(false)
+        }
         dialog.show()
         return ProgressUi(dialog, progressBinding)
+    }
+
+    private fun safeDismiss(dialog: AlertDialog?) {
+        if (dialog == null) return
+        try {
+            if (dialog.isShowing && !isDestroyed) {
+                dialog.dismiss()
+            }
+        } catch (_: Exception) {
+        }
     }
 }
