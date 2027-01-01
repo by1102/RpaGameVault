@@ -9,7 +9,10 @@ data class GameRecord(
     val dataDirPath: String,
     val tempApkPath: String,
     val installedAt: Long,
-    val notes: String = ""
+    val notes: String = "",
+    val pinned: Boolean = false,
+    val lastPlayedAt: Long = 0L,
+    val launchCount: Int = 0
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -19,6 +22,9 @@ data class GameRecord(
         put("tempApkPath", tempApkPath)
         put("installedAt", installedAt)
         put("notes", notes)
+        put("pinned", pinned)
+        put("lastPlayedAt", lastPlayedAt)
+        put("launchCount", launchCount)
     }
 
     companion object {
@@ -29,7 +35,10 @@ data class GameRecord(
             dataDirPath = obj.optString("dataDirPath"),
             tempApkPath = obj.optString("tempApkPath"),
             installedAt = obj.optLong("installedAt", System.currentTimeMillis()),
-            notes = obj.optString("notes", "")
+            notes = obj.optString("notes", ""),
+            pinned = obj.optBoolean("pinned", false),
+            lastPlayedAt = obj.optLong("lastPlayedAt", 0L),
+            launchCount = obj.optInt("launchCount", 0)
         )
     }
 }

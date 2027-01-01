@@ -1,5 +1,7 @@
 package com.rpagamevault.app.ui
 
+import android.graphics.drawable.Drawable
+import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -9,21 +11,25 @@ import com.rpagamevault.app.R
 import com.rpagamevault.app.databinding.ItemGameBinding
 import com.rpagamevault.app.model.GameRecord
 import com.rpagamevault.app.util.FileUtils
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class GameUiItem(
     val record: GameRecord,
     val isInstalled: Boolean,
     val dataSizeBytes: Long,
-    val hasCachedApk: Boolean
+    val hasCachedApk: Boolean,
+    val appIcon: Drawable? = null
 )
 
 class GameAdapter(
-    private val onLaunch: (GameUiItem) -> Unit,
-    private val onReinstallApk: (GameUiItem) -> Unit,
-    private val onUninstall: (GameUiItem) -> Unit
+    private val onCardClick: (GameUiItem) -> Unit,
+    private val onMoreClick: (GameUiItem, View) -> Unit
 ) : RecyclerView.Adapter<GameAdapter.GameViewHolder>() {
 
     private val items = mutableListOf<GameUiItem>()
+    private val dateFormatter = SimpleDateFormat("MM-dd", Locale.getDefault())
 
     fun submitList(newItems: List<GameUiItem>) {
         items.clear()
@@ -42,6 +48,20 @@ class GameAdapter(
 
     override fun getItemCount(): Int = items.size
 
+    private fun formatRelativeTime(timestampMs: Long): String {
+        val diffMs = (System.currentTimeMillis() - timestampMs).coerceAtLeast(0L)
+        val minutes = diffMs / 60_000L
+        val hours = diffMs / 3_600_000L
+        val days = diffMs / 86_400_000L
+        return when {
+            minutes < 1L -> "刚刚"
+            minutes < 60L -> "${minutes}分钟前"
+            hours < 24L -> "${hours}小时前"
+            days < 7L -> "${days}天前"
+            else -> dateFormatter.format(Date(timestampMs))
+        }
+    }
+
     inner class GameViewHolder(private val binding: ItemGameBinding) :
         RecyclerView.ViewHolder(binding.root) {
 
@@ -49,8 +69,23 @@ class GameAdapter(
             val ctx = binding.root.context
             val rec = item.record
 
+            if (item.appIcon != null) {
+                binding.ivGameIcon.setImageDrawable(item.appIcon)
+            } else {
+                binding.ivGameIcon.setImageResource(R.drawable.ic_game_placeholder)
+            }
+
             binding.tvGameName.text = rec.name.ifBlank { rec.packageName }
-            binding.tvPackageName.text = rec.packageName.ifBlank { "未识别包名（仅数据包）" }
+            binding.tvPinBadge.visibility = if (rec.pinned) View.VISIBLE else View.GONE
+
+            val strokeColorRes = if (rec.pinned) R.color.accent_primary else R.color.divider_color
+            val strokeDp = if (rec.pinned) 1.2f else 1f
+            binding.cardGame.strokeColor = ContextCompat.getColor(ctx, strokeColorRes)
+            binding.cardGame.strokeWidth = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP,
+                strokeDp,
+                ctx.resources.displayMetrics
+            ).toInt().coerceAtLeast(1)
 
             if (item.isInstalled) {
                 binding.tvStatus.text = "已安装"
@@ -60,20 +95,25 @@ class GameAdapter(
                 binding.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.accent_warning))
             }
 
-            binding.tvDataPath.text = if (rec.dataDirPath.isNotBlank()) {
-                "数据目录: ${FileUtils.toDisplayRelativePath(rec.dataDirPath)}"
-            } else {
-                "数据目录: 单 APK 直装版（无外置数据包）"
+            binding.tvPlayStats.text = when {
+                rec.launchCount > 0 && rec.lastPlayedAt > 0L ->
+                    "最近游玩 ${formatRelativeTime(rec.lastPlayedAt)} · 启动 ${rec.launchCount} 次"
+                item.isInstalled -> "点击卡片直接启动"
+                item.hasCachedApk -> "点击卡片安装 APK"
+                else -> "未安装 APK · 点右侧 ⋮ 管理"
             }
 
-            binding.tvDataSize.text = "外置数据占用: ${FileUtils.formatSize(item.dataSizeBytes)}"
+            if (rec.dataDirPath.isNotBlank()) {
+                binding.tvDataMeta.text =
+                    "外置数据 ${FileUtils.formatSize(item.dataSizeBytes)} · ${FileUtils.toDisplayRelativePath(rec.dataDirPath)}"
+                binding.tvDataMeta.setTextColor(ContextCompat.getColor(ctx, R.color.accent_primary))
+            } else {
+                binding.tvDataMeta.text = "本机游戏 · ${rec.packageName.ifBlank { "未识别包名" }}"
+                binding.tvDataMeta.setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
+            }
 
-            binding.btnReinstall.visibility = if (item.hasCachedApk) View.VISIBLE else View.GONE
-            binding.btnLaunch.isEnabled = item.isInstalled
-
-            binding.btnLaunch.setOnClickListener { onLaunch(item) }
-            binding.btnReinstall.setOnClickListener { onReinstallApk(item) }
-            binding.btnUninstall.setOnClickListener { onUninstall(item) }
+            binding.cardGame.setOnClickListener { onCardClick(item) }
+            binding.btnMore.setOnClickListener { onMoreClick(item, it) }
         }
     }
 }

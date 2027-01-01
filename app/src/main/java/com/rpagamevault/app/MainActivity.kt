@@ -18,9 +18,12 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.PopupMenu
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -32,15 +35,18 @@ import com.rpagamevault.app.databinding.DialogInstallConfigBinding
 import com.rpagamevault.app.databinding.DialogPasswordBinding
 import com.rpagamevault.app.databinding.DialogProgressBinding
 import com.rpagamevault.app.model.GameRecord
+import com.rpagamevault.app.ui.AppPickerAdapter
 import com.rpagamevault.app.ui.FilePickerAdapter
 import com.rpagamevault.app.ui.GameAdapter
 import com.rpagamevault.app.ui.GameUiItem
 import com.rpagamevault.app.util.ApkMeta
+import com.rpagamevault.app.util.AppScanner
 import com.rpagamevault.app.util.ArchiveErrorType
 import com.rpagamevault.app.util.ArchiveReadException
 import com.rpagamevault.app.util.FileScanner
 import com.rpagamevault.app.util.FileUtils
 import com.rpagamevault.app.util.GameAnalyzer
+import com.rpagamevault.app.util.InstalledAppItem
 import com.rpagamevault.app.util.ScannedFile
 import com.rpagamevault.app.util.ZipInspectionResult
 import kotlinx.coroutines.CancellationException
@@ -50,10 +56,22 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
+
+    private companion object {
+        const val MENU_PIN = 1
+        const val MENU_LAUNCH = 2
+        const val MENU_INSTALL_APK = 3
+        const val MENU_DETAILS = 4
+        const val MENU_REMOVE_ONLY = 5
+        const val MENU_UNINSTALL = 6
+    }
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var repository: LedgerRepository
@@ -61,6 +79,7 @@ class MainActivity : AppCompatActivity() {
 
     private var isOperationBusy = false
     private var activeOperationJob: Job? = null
+    private var refreshJob: Job? = null
 
     private val apkCacheDir: File
         get() = File(filesDir, "cached_apks").apply { mkdirs() }
@@ -70,11 +89,18 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            windowInsets
+        }
+
         repository = LedgerRepository(this)
         adapter = GameAdapter(
-            onLaunch = { launchGame(it) },
-            onReinstallApk = { triggerApkInstall(File(it.record.tempApkPath)) },
-            onUninstall = { confirmThoroughUninstall(it) }
+            onCardClick = { handleGameCardClick(it) },
+            onMoreClick = { item, anchor -> showGameMoreMenu(item, anchor) }
         )
 
         binding.recyclerGames.layoutManager = LinearLayoutManager(this)
@@ -84,6 +110,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnGrantInstall.setOnClickListener { requestInstallPermission() }
         binding.btnImportZip.setOnClickListener { startZipImportFlow() }
         binding.btnImportLoose.setOnClickListener { startLooseFilesImportFlow() }
+        binding.btnAdoptApps.setOnClickListener { startAdoptInstalledAppsFlow() }
         binding.btnScanResiduals.setOnClickListener { showResidualCleanerDialog() }
     }
 
@@ -96,6 +123,7 @@ class MainActivity : AppCompatActivity() {
     private fun setActionButtonsEnabled(enabled: Boolean) {
         binding.btnImportZip.isEnabled = enabled
         binding.btnImportLoose.isEnabled = enabled
+        binding.btnAdoptApps.isEnabled = enabled
         binding.btnScanResiduals.isEnabled = enabled
     }
 
@@ -182,7 +210,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshGameList() {
-        lifecycleScope.launch {
+        refreshJob?.cancel()
+        refreshJob = lifecycleScope.launch {
             val uiItems = withContext(Dispatchers.IO) {
                 repository.loadAll().map { record ->
                     val installed = GameAnalyzer.isPackageInstalled(this@MainActivity, record.packageName)
@@ -190,7 +219,12 @@ class MainActivity : AppCompatActivity() {
                         FileUtils.calculateSize(File(record.dataDirPath))
                     } else 0L
                     val hasCachedApk = record.tempApkPath.isNotBlank() && File(record.tempApkPath).exists()
-                    GameUiItem(record, installed, dataSize, hasCachedApk)
+                    val appIcon = GameAnalyzer.loadGameIcon(
+                        this@MainActivity,
+                        record.packageName,
+                        record.tempApkPath
+                    )
+                    GameUiItem(record, installed, dataSize, hasCachedApk, appIcon)
                 }
             }
 
@@ -199,7 +233,7 @@ class MainActivity : AppCompatActivity() {
             binding.emptyView.visibility = if (uiItems.isEmpty()) View.VISIBLE else View.GONE
 
             val totalSize = uiItems.sumOf { it.dataSizeBytes }
-            binding.tvSummary.text = "已托管 ${uiItems.size} 款 · 外置数据 ${FileUtils.formatSize(totalSize)}"
+            binding.tvSummary.text = "已收录 ${uiItems.size} 款 · 外置数据 ${FileUtils.formatSize(totalSize)}"
         }
     }
 
@@ -797,13 +831,280 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== 启动 / 安装 / 彻底卸载 ====================
+    // ==================== 收录手机中已安装的游戏 / 应用 ====================
+
+    private fun startAdoptInstalledAppsFlow() {
+        if (!beginBusyOperation()) return
+
+        val cancelled = AtomicBoolean(false)
+        val progressUi = showProgressDialog(
+            title = "正在扫描已安装的游戏与应用...",
+            initialDetail = "请稍候..."
+        ) {
+            cancelled.set(true)
+            activeOperationJob?.cancel()
+        }
+
+        activeOperationJob = lifecycleScope.launch {
+            val apps = try {
+                withContext(Dispatchers.IO) {
+                    val existingPackages = repository.loadAll()
+                        .mapNotNull { it.packageName.takeIf(String::isNotBlank) }
+                        .toSet()
+                    AppScanner.scanLaunchableUserApps(
+                        context = this@MainActivity,
+                        excludedPackages = existingPackages,
+                        isCancelled = { cancelled.get() || !isActive }
+                    )
+                }
+            } catch (e: CancellationException) {
+                return@launch
+            } catch (e: Exception) {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@MainActivity, "扫描应用失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            } finally {
+                safeDismiss(progressUi.dialog)
+                endBusyOperation()
+            }
+
+            if (cancelled.get() || isFinishing || isDestroyed) return@launch
+
+            if (apps.isEmpty()) {
+                Toast.makeText(this@MainActivity, "手机里可收录的第三方应用都已在启动器中", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+
+            showAppPickerDialog(apps) { selected ->
+                lifecycleScope.launch {
+                    val now = System.currentTimeMillis()
+                    val added = withContext(Dispatchers.IO) {
+                        val records = selected.map { app ->
+                            GameRecord(
+                                id = UUID.randomUUID().toString(),
+                                name = app.appName,
+                                packageName = app.packageName,
+                                dataDirPath = "",
+                                tempApkPath = "",
+                                installedAt = app.firstInstallTime.takeIf { it > 0L } ?: now
+                            )
+                        }
+                        repository.upsertAll(records)
+                    }
+                    refreshGameList()
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this@MainActivity, "已收录 $added 款到启动器", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showAppPickerDialog(
+        apps: List<InstalledAppItem>,
+        onConfirmed: (List<InstalledAppItem>) -> Unit
+    ) {
+        val pickerBinding = DialogFilePickerBinding.inflate(LayoutInflater.from(this))
+        pickerBinding.btnToggleAll.visibility = View.VISIBLE
+        pickerBinding.etSearch.hint = "搜索游戏名或包名..."
+
+        lateinit var pickerAdapter: AppPickerAdapter
+        fun updateHeader() {
+            val selected = pickerAdapter.getSelectedItems()
+            pickerBinding.tvPickerSubtitle.text = if (selected.isEmpty()) {
+                "勾选要加入启动器的已装游戏（共 ${apps.size} 款）"
+            } else {
+                "已选 ${selected.size} / ${apps.size} 款（游戏已优先排在前面）"
+            }
+            pickerBinding.btnToggleAll.text =
+                if (pickerAdapter.areAllFilteredSelected()) "取消全选" else "全选"
+        }
+
+        pickerAdapter = AppPickerAdapter(
+            allItems = apps,
+            onSelectionChanged = { updateHeader() }
+        )
+
+        updateHeader()
+        pickerBinding.btnToggleAll.setOnClickListener {
+            pickerAdapter.toggleSelectAllFiltered()
+        }
+
+        pickerBinding.rvFiles.layoutManager = LinearLayoutManager(this)
+        pickerBinding.rvFiles.adapter = pickerAdapter
+        if (apps.size > 4) {
+            val lp = pickerBinding.rvFiles.layoutParams
+            lp.height = (resources.displayMetrics.heightPixels * 0.55f).toInt()
+            pickerBinding.rvFiles.layoutParams = lp
+        }
+
+        if (apps.size >= 4) {
+            pickerBinding.etSearch.visibility = View.VISIBLE
+            pickerBinding.etSearch.doAfterTextChanged { text ->
+                val count = pickerAdapter.filter(text?.toString().orEmpty())
+                pickerBinding.tvFilterEmpty.text = "没有匹配的游戏或应用"
+                pickerBinding.tvFilterEmpty.visibility = if (count == 0) View.VISIBLE else View.GONE
+                updateHeader()
+            }
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("收录已安装游戏")
+            .setView(pickerBinding.root)
+            .setPositiveButton("收录到启动器") { _, _ ->
+                val selected = pickerAdapter.getSelectedItems()
+                if (selected.isEmpty()) {
+                    Toast.makeText(this, "请至少勾选一款游戏或应用", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                onConfirmed(selected)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ==================== 启动 / 菜单 / 安装 / 彻底卸载 ====================
+
+    private fun handleGameCardClick(item: GameUiItem) {
+        when {
+            item.isInstalled -> launchGame(item)
+            item.hasCachedApk -> {
+                Toast.makeText(this, "尚未安装 APK，正在拉起安装...", Toast.LENGTH_SHORT).show()
+                triggerApkInstall(File(item.record.tempApkPath))
+            }
+            else -> {
+                Toast.makeText(this, "该游戏未安装且无缓存 APK，可点右侧 ⋮ 管理", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun showGameMoreMenu(item: GameUiItem, anchor: View) {
+        val rec = item.record
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, MENU_PIN, 0, if (rec.pinned) "取消置顶" else "置顶到顶部")
+        if (item.isInstalled) {
+            popup.menu.add(0, MENU_LAUNCH, 1, "启动游戏")
+        }
+        if (item.hasCachedApk) {
+            popup.menu.add(0, MENU_INSTALL_APK, 2, "安装 / 重装 APK")
+        }
+        popup.menu.add(0, MENU_DETAILS, 3, "查看详情")
+        popup.menu.add(0, MENU_REMOVE_ONLY, 4, "仅移出启动器")
+        val hasManagedFiles = rec.dataDirPath.isNotBlank() || rec.tempApkPath.isNotBlank()
+        val uninstallLabel = if (hasManagedFiles) "彻底卸载" else "卸载应用"
+        if (item.isInstalled || hasManagedFiles) {
+            popup.menu.add(0, MENU_UNINSTALL, 5, uninstallLabel)
+        }
+
+        popup.setOnMenuItemClickListener { menuItem ->
+            when (menuItem.itemId) {
+                MENU_PIN -> {
+                    lifecycleScope.launch {
+                        val nowPinned = withContext(Dispatchers.IO) {
+                            repository.togglePin(rec.id)
+                        }
+                        refreshGameList()
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (nowPinned) "已置顶《${rec.name}》" else "已取消置顶",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    true
+                }
+                MENU_LAUNCH -> {
+                    launchGame(item)
+                    true
+                }
+                MENU_INSTALL_APK -> {
+                    triggerApkInstall(File(rec.tempApkPath))
+                    true
+                }
+                MENU_DETAILS -> {
+                    showGameDetailsDialog(item)
+                    true
+                }
+                MENU_REMOVE_ONLY -> {
+                    confirmRemoveFromLauncherOnly(item)
+                    true
+                }
+                MENU_UNINSTALL -> {
+                    confirmThoroughUninstall(item)
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun showGameDetailsDialog(item: GameUiItem) {
+        val rec = item.record
+        val timeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+        val lastPlayedText = if (rec.lastPlayedAt > 0L) timeFmt.format(Date(rec.lastPlayedAt)) else "尚未启动"
+        val details = buildString {
+            append("游戏名称：${rec.name.ifBlank { "未命名" }}\n")
+            append("包名：${rec.packageName.ifBlank { "未识别" }}\n")
+            append("安装状态：${if (item.isInstalled) "已安装" else "未安装 APK"}\n")
+            append("是否置顶：${if (rec.pinned) "已置顶" else "否"}\n")
+            append("启动次数：${rec.launchCount} 次\n")
+            append("上次游玩：$lastPlayedText\n")
+            if (rec.dataDirPath.isNotBlank()) {
+                append("外置目录：${FileUtils.toDisplayRelativePath(rec.dataDirPath)}\n")
+                append("数据占用：${FileUtils.formatSize(item.dataSizeBytes)}\n")
+            } else {
+                append("类型：本机应用 / 单 APK 游戏\n")
+            }
+            if (item.hasCachedApk) {
+                append("缓存 APK：存在\n")
+            }
+            if (rec.notes.isNotBlank()) {
+                append("\n—— 备注/说明 ——\n")
+                append(rec.notes)
+            }
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("游戏详情")
+            .setMessage(details.trimEnd())
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
+    private fun confirmRemoveFromLauncherOnly(item: GameUiItem) {
+        val rec = item.record
+        MaterialAlertDialogBuilder(this)
+            .setTitle("仅移出启动器？")
+            .setMessage("此操作只会把《${rec.name}》从「路游」列表中移除，不会卸载手机里的应用，也不会删除任何外置数据文件。")
+            .setPositiveButton("移出") { _, _ ->
+                lifecycleScope.launch {
+                    withContext(Dispatchers.IO) { repository.removeById(rec.id) }
+                    refreshGameList()
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this@MainActivity, "已移出启动器", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
 
     private fun launchGame(item: GameUiItem) {
         val pkg = item.record.packageName
         val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
         if (launchIntent != null) {
-            startActivity(launchIntent)
+            lifecycleScope.launch {
+                withContext(Dispatchers.IO) { repository.recordLaunch(item.record.id) }
+                refreshGameList()
+            }
+            try {
+                startActivity(launchIntent)
+            } catch (e: Exception) {
+                Toast.makeText(this, "启动失败：${e.message}", Toast.LENGTH_SHORT).show()
+            }
         } else {
             Toast.makeText(this, "未找到该应用，请先完成 APK 安装", Toast.LENGTH_SHORT).show()
         }
@@ -825,22 +1126,36 @@ class MainActivity : AppCompatActivity() {
 
     private fun confirmThoroughUninstall(item: GameUiItem) {
         val rec = item.record
-        val msg = buildString {
-            append("即将彻底清理《${rec.name}》：\n\n")
-            if (item.isInstalled) {
-                append("1. 拉起系统卸载程序：${rec.packageName}\n")
+        val hasManagedFiles = rec.dataDirPath.isNotBlank() || rec.tempApkPath.isNotBlank()
+        val title = if (hasManagedFiles) "确认彻底卸载？" else "确认卸载应用？"
+        val positiveText = if (hasManagedFiles) "彻底卸载" else "卸载"
+        val msg = if (hasManagedFiles) {
+            buildString {
+                append("即将彻底清理《${rec.name}》：\n\n")
+                if (item.isInstalled) {
+                    append("1. 拉起系统卸载程序：${rec.packageName}\n")
+                }
+                if (rec.dataDirPath.isNotBlank()) {
+                    append("2. 永久删除数据目录：${FileUtils.toDisplayRelativePath(rec.dataDirPath)}（${FileUtils.formatSize(item.dataSizeBytes)}）\n")
+                }
+                append("3. 清除缓存安装包及启动器记录\n\n")
+                append("注意：该操作会一并删除该目录下的数据文件，无法从回收站恢复。")
             }
-            if (rec.dataDirPath.isNotBlank()) {
-                append("2. 永久删除数据目录：${FileUtils.toDisplayRelativePath(rec.dataDirPath)}（${FileUtils.formatSize(item.dataSizeBytes)}）\n")
+        } else {
+            buildString {
+                append("即将卸载《${rec.name}》：\n\n")
+                if (item.isInstalled && rec.packageName.isNotBlank()) {
+                    append("1. 拉起系统卸载程序：${rec.packageName}\n")
+                }
+                append("2. 从「路游」启动器列表中移除记录\n\n")
+                append("如果只是不想在启动器里看到它，请选择「仅移出启动器」。")
             }
-            append("3. 清除缓存安装包及托管记录\n\n")
-            append("注意：该操作会一并删除该目录下的数据文件，无法从回收站恢复。")
         }
 
         MaterialAlertDialogBuilder(this)
-            .setTitle("确认彻底卸载？")
+            .setTitle(title)
             .setMessage(msg)
-            .setPositiveButton("彻底卸载") { _, _ ->
+            .setPositiveButton(positiveText) { _, _ ->
                 executeThoroughUninstall(item)
             }
             .setNegativeButton("取消", null)
@@ -849,6 +1164,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun executeThoroughUninstall(item: GameUiItem) {
         val rec = item.record
+        val hasManagedFiles = rec.dataDirPath.isNotBlank() || rec.tempApkPath.isNotBlank()
         lifecycleScope.launch {
             val freedBytes = withContext(Dispatchers.IO) {
                 var freed = 0L
@@ -869,11 +1185,12 @@ class MainActivity : AppCompatActivity() {
             refreshGameList()
 
             if (item.isInstalled && rec.packageName.isNotBlank()) {
-                Toast.makeText(
-                    this@MainActivity,
-                    "已清理 ${FileUtils.formatSize(freedBytes)} 残留文件，请在弹窗中确认卸载应用",
-                    Toast.LENGTH_LONG
-                ).show()
+                val toastMsg = if (hasManagedFiles) {
+                    "已清理 ${FileUtils.formatSize(freedBytes)} 残留文件，请在弹窗中确认卸载应用"
+                } else {
+                    "已移出列表，请在弹窗中确认卸载应用"
+                }
+                Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_LONG).show()
                 val uninstallIntent = Intent(Intent.ACTION_DELETE).apply {
                     data = Uri.parse("package:${rec.packageName}")
                 }

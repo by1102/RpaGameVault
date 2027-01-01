@@ -16,4 +16,7 @@
     <color name="badge_apk">#2E7D32</color>
     <color name="badge_rpa">#7B1FA2</color>
     <color name="badge_other">#455A64</color>
+    <color name="ic_launcher_background">#CBEDF6</color>
+    <color name="tag_pin_bg">#266C8CFF</color>
+    <color name="tag_game_bg">#2434C759</color>
 </resources>

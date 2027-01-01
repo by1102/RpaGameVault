@@ -2,6 +2,7 @@ package com.rpagamevault.app.util
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.drawable.Drawable
 import android.os.Build
 import android.util.Log
 import com.github.junrar.Archive as RarArchive
@@ -887,6 +888,44 @@ object GameAnalyzer {
         } catch (_: Exception) {
             false
         }
+    }
+
+    fun loadGameIcon(
+        context: Context,
+        packageName: String,
+        cachedApkPath: String
+    ): Drawable? {
+        val pm = context.packageManager
+        if (packageName.isNotBlank()) {
+            try {
+                return pm.getApplicationIcon(packageName)
+            } catch (_: Exception) {
+            }
+        }
+        if (cachedApkPath.isNotBlank()) {
+            val apkFile = File(cachedApkPath)
+            if (apkFile.exists() && apkFile.isFile) {
+                try {
+                    val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getPackageArchiveInfo(
+                            apkFile.absolutePath,
+                            PackageManager.PackageInfoFlags.of(0)
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageArchiveInfo(apkFile.absolutePath, 0)
+                    }
+                    val appInfo = info?.applicationInfo
+                    if (appInfo != null) {
+                        appInfo.sourceDir = apkFile.absolutePath
+                        appInfo.publicSourceDir = apkFile.absolutePath
+                        return appInfo.loadIcon(pm)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return null
     }
 
     fun extractFromZip(
