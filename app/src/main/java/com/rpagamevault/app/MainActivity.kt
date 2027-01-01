@@ -400,6 +400,9 @@ class MainActivity : AppCompatActivity() {
             if (!inspection.charsetName.isNullOrBlank()) {
                 append("\n文件名编码：${inspection.charsetName}")
             }
+            if (inspection.compressionSummary.isNotBlank()) {
+                append("\n压缩方式：${inspection.compressionSummary}")
+            }
         }
         dialogBinding.etGameName.setText(inspection.suggestedGameName)
 

@@ -8,6 +8,9 @@ import kotlinx.coroutines.CancellationException
 import net.lingala.zip4j.ZipFile
 import net.lingala.zip4j.exception.ZipException
 import net.lingala.zip4j.model.FileHeader
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry as ApacheZipEntry
+import org.apache.commons.compress.archivers.zip.ZipFile as ApacheZipFile
+import org.apache.commons.compress.archivers.zip.ZipMethod as ApacheZipMethod
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -18,6 +21,7 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.util.Locale
+import java.util.zip.CRC32
 
 enum class ArchiveErrorType {
     FILE_NOT_FOUND,
@@ -43,6 +47,11 @@ class ArchiveReadException(
     cause: Throwable? = null
 ) : Exception(userMessage, cause)
 
+enum class ZipEngine {
+    ZIP4J,
+    COMMONS_COMPRESS
+}
+
 data class ZipEntryRef(
     val headerIndex: Int,
     val rawHeaderName: String,
@@ -50,7 +59,8 @@ data class ZipEntryRef(
     val safeFileName: String,
     val uncompressedSize: Long,
     val crc: Long,
-    val isEncrypted: Boolean
+    val isEncrypted: Boolean,
+    val compressionMethod: Int = -1
 )
 
 data class ZipInspectionResult(
@@ -62,7 +72,9 @@ data class ZipInspectionResult(
     val suggestedRelativePath: String,
     val totalExtractBytes: Long,
     val isEncrypted: Boolean,
-    val charsetName: String?
+    val charsetName: String?,
+    val engine: ZipEngine = ZipEngine.ZIP4J,
+    val compressionSummary: String = ""
 ) {
     val apkEntryName: String?
         get() = apkEntry?.entryName
@@ -108,6 +120,29 @@ object GameAnalyzer {
         if (isCancelled()) throw CancellationException("用户取消分析")
         val preflight = preflightCheck(zipFile)
         if (isCancelled()) throw CancellationException("用户取消分析")
+
+        return try {
+            inspectWithZip4j(zipFile, preflight, password, isCancelled)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ArchiveReadException) {
+            val shouldFallback = e.errorType == ArchiveErrorType.UNSUPPORTED_COMPRESSION ||
+                (e.errorType == ArchiveErrorType.UNKNOWN && preflight.hasZipMagic && password.isNullOrEmpty())
+            if (shouldFallback) {
+                Log.i(TAG, "Zip4j fallback to Commons Compress: ${e.technicalDetail}")
+                inspectWithCommonsCompress(zipFile, preflight, isCancelled)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private fun inspectWithZip4j(
+        zipFile: File,
+        preflight: PreflightInfo,
+        password: String?,
+        isCancelled: () -> Boolean
+    ): ZipInspectionResult {
         val loaded = loadZipHeaders(zipFile, preflight, isCancelled)
 
         if (loaded.isSplitArchive) {
@@ -223,7 +258,153 @@ object GameAnalyzer {
             suggestedRelativePath = guessedPath,
             totalExtractBytes = totalBytes,
             isEncrypted = isEncrypted,
-            charsetName = loaded.charsetName
+            charsetName = loaded.charsetName,
+            engine = ZipEngine.ZIP4J,
+            compressionSummary = ""
+        )
+    }
+
+    private fun inspectWithCommonsCompress(
+        zipFile: File,
+        preflight: PreflightInfo,
+        isCancelled: () -> Boolean
+    ): ZipInspectionResult {
+        var apkEntry: ZipEntryRef? = null
+        val rpaByLeaf = LinkedHashMap<String, ZipEntryRef>()
+        val notesBuilder = StringBuilder()
+        var totalBytes = 0L
+        var totalNoteBytes = 0
+        var attemptedTxtCount = 0
+
+        try {
+            ApacheZipFile.builder()
+                .setFile(zipFile)
+                .setCharset(Charsets.UTF_8)
+                .get()
+                .use { apacheZip ->
+                    val entriesEnum = apacheZip.entries
+                    var index = 0
+                    while (entriesEnum.hasMoreElements()) {
+                        if (isCancelled()) throw CancellationException("用户取消分析")
+                        val entry = entriesEnum.nextElement()
+                        val currentIndex = index++
+                        if (entry.isDirectory) continue
+
+                        val rawHeaderName = entry.name.orEmpty()
+                        val displayName = decodeApacheEntryName(entry)
+                        val normalized = normalizeEntryPath(displayName)
+                        val safeLeaf = extractSafeLeafName(normalized) ?: continue
+                        if (isMacOsJunk(normalized, safeLeaf)) continue
+
+                        val lower = safeLeaf.lowercase(Locale.ROOT)
+                        val size = entry.size.coerceAtLeast(0L)
+
+                        when {
+                            lower.endsWith(".apk") -> {
+                                if (apkEntry == null) {
+                                    verifyApacheEntryReadable(apacheZip, entry, safeLeaf, zipFile, preflight)
+                                    apkEntry = ZipEntryRef(
+                                        headerIndex = currentIndex,
+                                        rawHeaderName = rawHeaderName,
+                                        entryName = normalized,
+                                        safeFileName = safeLeaf,
+                                        uncompressedSize = size,
+                                        crc = entry.crc,
+                                        isEncrypted = false,
+                                        compressionMethod = entry.method
+                                    )
+                                    totalBytes = safeAddBytes(totalBytes, size)
+                                }
+                            }
+                            lower.endsWith(".rpa") -> {
+                                verifyApacheEntryReadable(apacheZip, entry, safeLeaf, zipFile, preflight)
+                                val existing = rpaByLeaf[safeLeaf]
+                                if (existing == null) {
+                                    rpaByLeaf[safeLeaf] = ZipEntryRef(
+                                        headerIndex = currentIndex,
+                                        rawHeaderName = rawHeaderName,
+                                        entryName = normalized,
+                                        safeFileName = safeLeaf,
+                                        uncompressedSize = size,
+                                        crc = entry.crc,
+                                        isEncrypted = false,
+                                        compressionMethod = entry.method
+                                    )
+                                    totalBytes = safeAddBytes(totalBytes, size)
+                                } else if (size > existing.uncompressedSize) {
+                                    totalBytes = safeAddBytes((totalBytes - existing.uncompressedSize).coerceAtLeast(0L), size)
+                                    rpaByLeaf[safeLeaf] = ZipEntryRef(
+                                        headerIndex = currentIndex,
+                                        rawHeaderName = rawHeaderName,
+                                        entryName = normalized,
+                                        safeFileName = safeLeaf,
+                                        uncompressedSize = size,
+                                        crc = entry.crc,
+                                        isEncrypted = false,
+                                        compressionMethod = entry.method
+                                    )
+                                }
+                            }
+                            lower.endsWith(".txt") &&
+                                size in 1..MAX_SINGLE_NOTE_BYTES &&
+                                totalNoteBytes < MAX_TOTAL_NOTE_BYTES &&
+                                attemptedTxtCount < MAX_TXT_ENTRIES -> {
+                                if (apacheZip.canReadEntryData(entry)) {
+                                    attemptedTxtCount++
+                                    try {
+                                        val remaining = (MAX_TOTAL_NOTE_BYTES - totalNoteBytes)
+                                            .coerceAtMost(MAX_SINGLE_NOTE_BYTES)
+                                        val bytes = apacheZip.getInputStream(entry).use {
+                                            readBoundedBytes(it, remaining, isCancelled)
+                                        }
+                                        if (bytes.isNotEmpty()) {
+                                            totalNoteBytes += bytes.size
+                                            notesBuilder.append(decodeTextBytesSmart(bytes)).append("\n")
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        Log.w(TAG, "Skip unreadable txt entry(commons): $safeLeaf (${e.message})")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ArchiveReadException) {
+            throw e
+        } catch (e: Exception) {
+            throw classifyZipError(e, zipFile, preflight, stage = "读取压缩包目录(扩展引擎)")
+        }
+
+        val rpaEntries = rpaByLeaf.values.toList()
+        val noteText = notesBuilder.toString().trim()
+        val guessedName = guessNameFromFiles(apkEntry?.safeFileName, zipFile.nameWithoutExtension)
+        val guessedPath = detectTargetRelativePath(
+            noteText = noteText,
+            hintFileName = apkEntry?.entryName ?: zipFile.name,
+            fallbackGameName = guessedName
+        )
+
+        val compressionSummary = buildList {
+            apkEntry?.let { add(formatZipMethod(it.compressionMethod)) }
+            rpaEntries.forEach { add(formatZipMethod(it.compressionMethod)) }
+        }.distinct().joinToString(" / ")
+
+        return ZipInspectionResult(
+            zipFile = zipFile,
+            apkEntry = apkEntry,
+            rpaEntries = rpaEntries,
+            noteText = noteText,
+            suggestedGameName = guessedName,
+            suggestedRelativePath = guessedPath,
+            totalExtractBytes = totalBytes,
+            isEncrypted = false,
+            charsetName = null,
+            engine = ZipEngine.COMMONS_COMPRESS,
+            compressionSummary = compressionSummary
         )
     }
 
@@ -370,95 +551,183 @@ object GameAnalyzer {
         val committedBackups = mutableListOf<Pair<File, File?>>() // destFile -> backupFile?
 
         try {
-            openZip4j(inspection.zipFile, inspection.charsetName, password).use { zip ->
-                val headers = zip.fileHeaders ?: emptyList()
-                val targets = mutableListOf<Pair<ZipEntryRef, File>>()
+            val targets = mutableListOf<Pair<ZipEntryRef, File>>()
 
-                inspection.apkEntry?.let { apkRef ->
-                    val outApk = resolveSafeChildFile(apkCacheDir, apkRef.safeFileName)
-                    targets.add(apkRef to outApk)
-                    extractedApk = outApk
-                }
+            inspection.apkEntry?.let { apkRef ->
+                val outApk = resolveSafeChildFile(apkCacheDir, apkRef.safeFileName)
+                targets.add(apkRef to outApk)
+                extractedApk = outApk
+            }
 
-                inspection.rpaEntries.forEach { rpaRef ->
-                    val outRpa = resolveSafeChildFile(targetDataDir, rpaRef.safeFileName)
-                    targets.add(rpaRef to outRpa)
-                }
+            inspection.rpaEntries.forEach { rpaRef ->
+                val outRpa = resolveSafeChildFile(targetDataDir, rpaRef.safeFileName)
+                targets.add(rpaRef to outRpa)
+            }
 
-                val runToken = System.nanoTime()
-                for ((idx, pair) in targets.withIndex()) {
-                    val (ref, destFile) = pair
-                    if (isCancelled()) throw CancellationException("用户取消解压")
+            val runToken = System.nanoTime()
 
-                    val header = resolveHeader(headers, ref)
-                        ?: throw ArchiveReadException(
-                            errorType = ArchiveErrorType.TRUNCATED_OR_CORRUPTED,
-                            userMessage = "无法在压缩包内定位文件：${ref.safeFileName}，压缩包可能已被修改或损坏。",
-                            technicalDetail = buildDiag(inspection.zipFile, preflight, "missingHeader=${ref.entryName}")
-                        )
+            when (inspection.engine) {
+                ZipEngine.ZIP4J -> {
+                    openZip4j(inspection.zipFile, inspection.charsetName, password).use { zip ->
+                        val headers = zip.fileHeaders ?: emptyList()
 
-                    val parentDir = destFile.parentFile
-                        ?: throw IOException("无效的目标目录：${destFile.absolutePath}")
-                    parentDir.mkdirs()
-                    val partFile = resolveSafeChildFile(parentDir, "${destFile.name}.$runToken.$idx.part")
-                    if (partFile.exists()) partFile.delete()
-                    stagedEntries.add(partFile to destFile)
+                        for ((idx, pair) in targets.withIndex()) {
+                            val (ref, destFile) = pair
+                            if (isCancelled()) throw CancellationException("用户取消解压")
 
-                    zip.getInputStream(header).use { input ->
-                        FileOutputStream(partFile).use { output ->
-                            var lastReportTime = 0L
-                            while (true) {
-                                if (isCancelled()) throw CancellationException("用户取消解压")
-                                val read = input.read(buffer)
-                                if (read <= 0) break
-                                output.write(buffer, 0, read)
-                                processedBytes += read
-                                val now = System.currentTimeMillis()
-                                if (now - lastReportTime >= 150L) {
-                                    lastReportTime = now
-                                    if (declaredTotalBytes > 0L) {
-                                        val pct = ((processedBytes * 100L) / declaredTotalBytes)
-                                            .toInt()
-                                            .coerceIn(0, 99)
-                                        onProgress(
-                                            pct,
-                                            "正在释放 ${ref.safeFileName} (${FileUtils.formatSize(processedBytes)} / ${FileUtils.formatSize(declaredTotalBytes)})"
-                                        )
-                                    } else {
-                                        onProgress(
-                                            -1,
-                                            "正在释放 ${ref.safeFileName} (${FileUtils.formatSize(processedBytes)})"
-                                        )
+                            val header = resolveHeader(headers, ref)
+                                ?: throw ArchiveReadException(
+                                    errorType = ArchiveErrorType.TRUNCATED_OR_CORRUPTED,
+                                    userMessage = "无法在压缩包内定位文件：${ref.safeFileName}，压缩包可能已被修改或损坏。",
+                                    technicalDetail = buildDiag(inspection.zipFile, preflight, "missingHeader=${ref.entryName}")
+                                )
+
+                            val parentDir = destFile.parentFile
+                                ?: throw IOException("无效的目标目录：${destFile.absolutePath}")
+                            parentDir.mkdirs()
+                            val partFile = resolveSafeChildFile(parentDir, "${destFile.name}.$runToken.$idx.part")
+                            if (partFile.exists()) partFile.delete()
+                            stagedEntries.add(partFile to destFile)
+
+                            zip.getInputStream(header).use { input ->
+                                FileOutputStream(partFile).use { output ->
+                                    var lastReportTime = 0L
+                                    while (true) {
+                                        if (isCancelled()) throw CancellationException("用户取消解压")
+                                        val read = input.read(buffer)
+                                        if (read <= 0) break
+                                        output.write(buffer, 0, read)
+                                        processedBytes += read
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastReportTime >= 150L) {
+                                            lastReportTime = now
+                                            if (declaredTotalBytes > 0L) {
+                                                val pct = ((processedBytes * 100L) / declaredTotalBytes)
+                                                    .toInt()
+                                                    .coerceIn(0, 99)
+                                                onProgress(
+                                                    pct,
+                                                    "正在释放 ${ref.safeFileName} (${FileUtils.formatSize(processedBytes)} / ${FileUtils.formatSize(declaredTotalBytes)})"
+                                                )
+                                            } else {
+                                                onProgress(
+                                                    -1,
+                                                    "正在释放 ${ref.safeFileName} (${FileUtils.formatSize(processedBytes)})"
+                                                )
+                                            }
+                                        }
                                     }
+                                    output.flush()
                                 }
                             }
-                            output.flush()
                         }
                     }
                 }
+                ZipEngine.COMMONS_COMPRESS -> {
+                    ApacheZipFile.builder()
+                        .setFile(inspection.zipFile)
+                        .setCharset(Charsets.UTF_8)
+                        .get()
+                        .use { apacheZip ->
+                            val allEntries = mutableListOf<ApacheZipEntry>()
+                            val entriesEnum = apacheZip.entries
+                            while (entriesEnum.hasMoreElements()) {
+                                allEntries.add(entriesEnum.nextElement())
+                            }
 
-                if (isCancelled()) throw CancellationException("用户取消解压")
+                            for ((idx, pair) in targets.withIndex()) {
+                                val (ref, destFile) = pair
+                                if (isCancelled()) throw CancellationException("用户取消解压")
 
-                for ((idx, stagePair) in stagedEntries.withIndex()) {
-                    if (isCancelled()) throw CancellationException("用户取消解压")
-                    val (partFile, destFile) = stagePair
-                    var backupFile: File? = null
-                    if (destFile.exists()) {
-                        val bak = resolveSafeChildFile(destFile.parentFile!!, "${destFile.name}.$runToken.$idx.bak")
-                        if (!destFile.renameTo(bak)) {
-                            throw IOException("无法备份已有目标文件：${destFile.absolutePath}")
+                                val entry = resolveApacheEntry(allEntries, ref)
+                                    ?: throw ArchiveReadException(
+                                        errorType = ArchiveErrorType.TRUNCATED_OR_CORRUPTED,
+                                        userMessage = "无法在压缩包内定位文件：${ref.safeFileName}，压缩包可能已被修改或损坏。",
+                                        technicalDetail = buildDiag(
+                                            inspection.zipFile,
+                                            preflight,
+                                            "engine=commons-compress, missingEntry=${ref.entryName}"
+                                        )
+                                    )
+
+                                val parentDir = destFile.parentFile
+                                    ?: throw IOException("无效的目标目录：${destFile.absolutePath}")
+                                parentDir.mkdirs()
+                                val partFile = resolveSafeChildFile(parentDir, "${destFile.name}.$runToken.$idx.part")
+                                if (partFile.exists()) partFile.delete()
+                                stagedEntries.add(partFile to destFile)
+
+                                val crc32 = CRC32()
+                                apacheZip.getInputStream(entry).use { input ->
+                                    FileOutputStream(partFile).use { output ->
+                                        var lastReportTime = 0L
+                                        while (true) {
+                                            if (isCancelled()) throw CancellationException("用户取消解压")
+                                            val read = input.read(buffer)
+                                            if (read <= 0) break
+                                            output.write(buffer, 0, read)
+                                            crc32.update(buffer, 0, read)
+                                            processedBytes += read
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastReportTime >= 150L) {
+                                                lastReportTime = now
+                                                if (declaredTotalBytes > 0L) {
+                                                    val pct = ((processedBytes * 100L) / declaredTotalBytes)
+                                                        .toInt()
+                                                        .coerceIn(0, 99)
+                                                    onProgress(
+                                                        pct,
+                                                        "正在释放 ${ref.safeFileName} (${FileUtils.formatSize(processedBytes)} / ${FileUtils.formatSize(declaredTotalBytes)})"
+                                                    )
+                                                } else {
+                                                    onProgress(
+                                                        -1,
+                                                        "正在释放 ${ref.safeFileName} (${FileUtils.formatSize(processedBytes)})"
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        output.flush()
+                                    }
+                                }
+
+                                if (ref.crc >= 0L && entry.crc >= 0L && crc32.value != ref.crc) {
+                                    throw ArchiveReadException(
+                                        errorType = ArchiveErrorType.TRUNCATED_OR_CORRUPTED,
+                                        userMessage = "文件「${ref.safeFileName}」解压校验失败（CRC 不匹配），压缩包可能已损坏。",
+                                        technicalDetail = buildDiag(
+                                            inspection.zipFile,
+                                            preflight,
+                                            "engine=commons-compress, entry=${ref.safeFileName}, expectedCrc=${ref.crc}, actualCrc=${crc32.value}"
+                                        )
+                                    )
+                                }
+                            }
                         }
-                        backupFile = bak
-                    }
-                    if (!partFile.renameTo(destFile)) {
-                        backupFile?.renameTo(destFile)
-                        throw IOException("无法写入目标文件：${destFile.absolutePath}")
-                    }
-                    committedBackups.add(destFile to backupFile)
                 }
-
-                committedBackups.forEach { (_, bak) -> bak?.delete() }
             }
+
+            if (isCancelled()) throw CancellationException("用户取消解压")
+
+            for ((idx, stagePair) in stagedEntries.withIndex()) {
+                if (isCancelled()) throw CancellationException("用户取消解压")
+                val (partFile, destFile) = stagePair
+                var backupFile: File? = null
+                if (destFile.exists()) {
+                    val bak = resolveSafeChildFile(destFile.parentFile!!, "${destFile.name}.$runToken.$idx.bak")
+                    if (!destFile.renameTo(bak)) {
+                        throw IOException("无法备份已有目标文件：${destFile.absolutePath}")
+                    }
+                    backupFile = bak
+                }
+                if (!partFile.renameTo(destFile)) {
+                    backupFile?.renameTo(destFile)
+                    throw IOException("无法写入目标文件：${destFile.absolutePath}")
+                }
+                committedBackups.add(destFile to backupFile)
+            }
+
+            committedBackups.forEach { (_, bak) -> bak?.delete() }
         } catch (e: CancellationException) {
             rollbackExtraction(stagedEntries, committedBackups)
             throw e
@@ -792,6 +1061,83 @@ object GameAnalyzer {
         }
         val candidates = headers.filter { matches(it) }
         return if (candidates.size == 1) candidates.first() else null
+    }
+
+    private fun resolveApacheEntry(entries: List<ApacheZipEntry>, ref: ZipEntryRef): ApacheZipEntry? {
+        fun matches(entry: ApacheZipEntry): Boolean {
+            return !entry.isDirectory &&
+                entry.name.orEmpty() == ref.rawHeaderName &&
+                entry.crc == ref.crc &&
+                entry.method == ref.compressionMethod &&
+                (entry.size < 0L || entry.size == ref.uncompressedSize)
+        }
+
+        val byIndex = entries.getOrNull(ref.headerIndex)
+        if (byIndex != null && matches(byIndex)) {
+            return byIndex
+        }
+        val candidates = entries.filter { matches(it) }
+        return if (candidates.size == 1) candidates.first() else null
+    }
+
+    private fun decodeApacheEntryName(entry: ApacheZipEntry): String {
+        if (entry.generalPurposeBit?.usesUTF8ForNames() == true) {
+            return entry.name.orEmpty()
+        }
+        val raw = entry.rawName ?: return entry.name.orEmpty()
+        return decodeTextBytesSmart(raw)
+    }
+
+    private fun verifyApacheEntryReadable(
+        apacheZip: ApacheZipFile,
+        entry: ApacheZipEntry,
+        safeLeaf: String,
+        zipFile: File,
+        preflight: PreflightInfo
+    ) {
+        val encrypted = entry.generalPurposeBit?.usesEncryption() == true
+        if (!apacheZip.canReadEntryData(entry)) {
+            val methodLabel = formatZipMethod(entry.method)
+            if (encrypted) {
+                throw ArchiveReadException(
+                    errorType = ArchiveErrorType.UNSUPPORTED_COMPRESSION,
+                    userMessage = "该压缩包同时使用了加密和扩展压缩算法（$methodLabel），暂不支持直接解密解压。\n\n建议先用 ZArchiver 解压出 APK 和 .rpa，再用「导入零散 APK+RPA」。",
+                    technicalDetail = buildDiag(
+                        zipFile,
+                        preflight,
+                        "engine=commons-compress, entry=$safeLeaf, method=${entry.method}($methodLabel), encrypted=true"
+                    )
+                )
+            } else {
+                throw ArchiveReadException(
+                    errorType = ArchiveErrorType.UNSUPPORTED_COMPRESSION,
+                    userMessage = "该 ZIP 内的文件「$safeLeaf」使用了暂不支持的压缩算法（$methodLabel，method=${entry.method}）。\n\n建议先用 ZArchiver 解压出 APK 和 .rpa，再用「导入零散 APK+RPA」。",
+                    technicalDetail = buildDiag(
+                        zipFile,
+                        preflight,
+                        "engine=commons-compress, entry=$safeLeaf, method=${entry.method}($methodLabel), encrypted=false"
+                    )
+                )
+            }
+        }
+    }
+
+    private fun formatZipMethod(code: Int): String {
+        return when (code) {
+            0 -> "STORE"
+            1 -> "Shrink"
+            6 -> "Implode"
+            8 -> "DEFLATE"
+            9 -> "Deflate64"
+            12 -> "BZIP2"
+            14 -> "LZMA"
+            20 -> "Zstd"
+            93 -> "Zstd"
+            95 -> "XZ"
+            98 -> "PPMd"
+            99 -> "AES"
+            else -> ApacheZipMethod.getMethodByCode(code)?.name ?: "Unknown($code)"
+        }
     }
 
     private fun rollbackExtraction(
