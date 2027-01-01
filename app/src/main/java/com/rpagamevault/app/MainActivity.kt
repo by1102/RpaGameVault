@@ -41,6 +41,7 @@ import com.rpagamevault.app.ui.GameAdapter
 import com.rpagamevault.app.ui.GameUiItem
 import com.rpagamevault.app.util.ApkMeta
 import com.rpagamevault.app.util.AppScanner
+import com.rpagamevault.app.util.AppUpdater
 import com.rpagamevault.app.util.ArchiveErrorType
 import com.rpagamevault.app.util.ArchiveReadException
 import com.rpagamevault.app.util.FileScanner
@@ -48,6 +49,7 @@ import com.rpagamevault.app.util.FileUtils
 import com.rpagamevault.app.util.GameAnalyzer
 import com.rpagamevault.app.util.InstalledAppItem
 import com.rpagamevault.app.util.ScannedFile
+import com.rpagamevault.app.util.UpdateReleaseInfo
 import com.rpagamevault.app.util.ZipInspectionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -80,6 +82,7 @@ class MainActivity : AppCompatActivity() {
     private var isOperationBusy = false
     private var activeOperationJob: Job? = null
     private var refreshJob: Job? = null
+    private var cachedAvailableUpdate: UpdateReleaseInfo? = null
 
     private val apkCacheDir: File
         get() = File(filesDir, "cached_apks").apply { mkdirs() }
@@ -106,12 +109,17 @@ class MainActivity : AppCompatActivity() {
         binding.recyclerGames.layoutManager = LinearLayoutManager(this)
         binding.recyclerGames.adapter = adapter
 
+        binding.tvVersionBadge.text = "v${BuildConfig.VERSION_NAME}"
+        binding.tvVersionBadge.setOnClickListener { handleVersionBadgeClick() }
+
         binding.btnGrantStorage.setOnClickListener { requestStoragePermission() }
         binding.btnGrantInstall.setOnClickListener { requestInstallPermission() }
         binding.btnImportZip.setOnClickListener { startZipImportFlow() }
         binding.btnImportLoose.setOnClickListener { startLooseFilesImportFlow() }
         binding.btnAdoptApps.setOnClickListener { startAdoptInstalledAppsFlow() }
         binding.btnScanResiduals.setOnClickListener { showResidualCleanerDialog() }
+
+        checkForUpdateSilently()
     }
 
     override fun onResume() {
@@ -125,6 +133,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnImportLoose.isEnabled = enabled
         binding.btnAdoptApps.isEnabled = enabled
         binding.btnScanResiduals.isEnabled = enabled
+        binding.tvVersionBadge.isEnabled = enabled
     }
 
     private fun beginBusyOperation(): Boolean {
@@ -1397,6 +1406,193 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    // ==================== 在线检查更新与下载安装 ====================
+
+    private fun checkForUpdateSilently() {
+        lifecycleScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) { AppUpdater.checkLatestRelease() }
+            } catch (_: Exception) {
+                return@launch
+            }
+            if (isFinishing || isDestroyed) return@launch
+            if (result.hasUpdate) {
+                cachedAvailableUpdate = result.release
+                applyUpdateAvailableBadge()
+            }
+        }
+    }
+
+    private fun applyUpdateAvailableBadge() {
+        binding.tvVersionBadge.text = "有新版 ↑"
+        binding.tvVersionBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_secondary))
+        binding.tvVersionBadge.setBackgroundResource(R.drawable.bg_pill_tag_green)
+    }
+
+    private fun applyCurrentVersionBadge() {
+        binding.tvVersionBadge.text = "v${BuildConfig.VERSION_NAME}"
+        binding.tvVersionBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_primary))
+        binding.tvVersionBadge.setBackgroundResource(R.drawable.bg_pill_tag)
+    }
+
+    private fun handleVersionBadgeClick() {
+        val cached = cachedAvailableUpdate
+        if (cached != null) {
+            showUpdateAvailableDialog(cached, isFromCache = true)
+            return
+        }
+        checkForUpdateInteractive()
+    }
+
+    private fun checkForUpdateInteractive() {
+        if (!beginBusyOperation()) return
+
+        val progressUi = showProgressDialog(
+            title = "正在检查更新...",
+            initialDetail = "当前版本 v${BuildConfig.VERSION_NAME}"
+        ) {
+            activeOperationJob?.cancel()
+        }
+
+        activeOperationJob = lifecycleScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) { AppUpdater.checkLatestRelease() }
+            } catch (e: CancellationException) {
+                return@launch
+            } catch (e: Exception) {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        e.message ?: "检查更新失败",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                return@launch
+            } finally {
+                safeDismiss(progressUi.dialog)
+                endBusyOperation()
+            }
+
+            if (isFinishing || isDestroyed) return@launch
+
+            if (result.hasUpdate) {
+                cachedAvailableUpdate = result.release
+                applyUpdateAvailableBadge()
+                showUpdateAvailableDialog(result.release, isFromCache = false)
+            } else {
+                cachedAvailableUpdate = null
+                applyCurrentVersionBadge()
+                Toast.makeText(
+                    this@MainActivity,
+                    "当前已是最新版本（v${BuildConfig.VERSION_NAME}）",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun showUpdateAvailableDialog(release: UpdateReleaseInfo, isFromCache: Boolean) {
+        val sizeText = if (release.apkSizeBytes > 0L) FileUtils.formatSize(release.apkSizeBytes) else "未知大小"
+        val message = buildString {
+            append("当前版本：v${BuildConfig.VERSION_NAME}\n")
+            append("最新版本：${release.tagName}（$sizeText）")
+            if (release.releaseNotes.isNotBlank()) {
+                append("\n\n—— 更新说明 ——\n")
+                append(release.releaseNotes)
+            }
+        }
+
+        val builder = MaterialAlertDialogBuilder(this)
+            .setTitle("发现新版本 ${release.tagName}")
+            .setMessage(message)
+            .setPositiveButton("下载并安装") { _, _ ->
+                if (!hasInstallPermission()) {
+                    Toast.makeText(this, "请先开启“安装未知应用权限”", Toast.LENGTH_SHORT).show()
+                    requestInstallPermission()
+                } else {
+                    downloadAndInstallUpdate(release)
+                }
+            }
+            .setNegativeButton("稍后再说", null)
+
+        if (isFromCache) {
+            builder.setNeutralButton("重新检查") { _, _ ->
+                cachedAvailableUpdate = null
+                checkForUpdateInteractive()
+            }
+        }
+
+        builder.show()
+    }
+
+    private fun downloadAndInstallUpdate(release: UpdateReleaseInfo) {
+        if (!beginBusyOperation()) return
+
+        val cancelled = AtomicBoolean(false)
+        val progressUi = showProgressDialog(
+            title = "正在下载路游 ${release.tagName}...",
+            initialDetail = "正在连接 GitHub Releases..."
+        ) {
+            cancelled.set(true)
+            activeOperationJob?.cancel()
+        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        activeOperationJob = lifecycleScope.launch {
+            val apkFile = try {
+                withContext(Dispatchers.IO) {
+                    AppUpdater.downloadApk(
+                        context = this@MainActivity,
+                        release = release,
+                        isCancelled = { cancelled.get() || !isActive }
+                    ) { pct, downloaded, total ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                if (pct < 0) {
+                                    progressUi.binding.progressBar.isIndeterminate = true
+                                    progressUi.binding.tvProgressDetail.text =
+                                        "已下载 ${FileUtils.formatSize(downloaded)}"
+                                } else {
+                                    progressUi.binding.progressBar.isIndeterminate = false
+                                    progressUi.binding.progressBar.progress = pct
+                                    progressUi.binding.tvProgressDetail.text =
+                                        "$pct% · ${FileUtils.formatSize(downloaded)} / ${FileUtils.formatSize(total)}"
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@MainActivity, "已取消下载更新", Toast.LENGTH_SHORT).show()
+                }
+                return@launch
+            } catch (e: Exception) {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        e.message ?: "下载更新失败",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                return@launch
+            } finally {
+                safeDismiss(progressUi.dialog)
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                endBusyOperation()
+            }
+
+            if (cancelled.get() || isFinishing || isDestroyed) return@launch
+
+            Toast.makeText(this@MainActivity, "下载完成并校验通过，正在拉起安装...", Toast.LENGTH_SHORT).show()
+            try {
+                triggerApkInstall(apkFile)
+            } catch (e: Exception) {
+                Toast.makeText(this@MainActivity, "拉起安装失败：${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     // ==================== 诊断错误弹窗与辅助进度弹窗 ====================

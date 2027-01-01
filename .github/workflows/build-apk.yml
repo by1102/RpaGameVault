@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,12 +27,120 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+      - name: Decode and verify Release signing keystore
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required GitHub secret: $var"
+              exit 1
+            fi
+          done
+          KEYSTORE_PATH="$RUNNER_TEMP/luyou-release.p12"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_PATH"
+          keytool -list -keystore "$KEYSTORE_PATH" -storetype PKCS12 \
+            -alias "$ANDROID_KEY_ALIAS" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD"
+          echo "path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Extract app version metadata
+        id: version
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          text = open("app/build.gradle.kts", "r", encoding="utf-8").read()
+          vc_match = re.search(r'versionCode\s*=\s*(?:envVersionCode\s*\?:\s*)?(\d+)', text)
+          vn_match = re.search(r'versionName\s*=\s*(?:envVersionName\s*\?:\s*)?"([^"]+)"', text)
+          if not vc_match or not vn_match:
+              raise SystemExit("Failed to parse versionCode/versionName from app/build.gradle.kts")
+          vc = vc_match.group(1)
+          vn = vn_match.group(1)
+          tag = f"v{vn}"
+          print(f"Parsed version: {tag} (versionCode={vc})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version_code={vc}\n")
+              out.write(f"version_name={vn}\n")
+              out.write(f"tag={tag}\n")
+          PY
+
+      - name: Build Signed Release APK
+        id: build_apk
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          gradle assembleRelease --stacktrace
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::Expected signed APK not found at $APK_SRC"
+            exit 1
+          fi
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+          "$APKSIGNER" verify --print-certs "$APK_SRC"
+
+          VERSION_NAME="${{ steps.version.outputs.version_name }}"
+          APK_NAME="LuYou-v${VERSION_NAME}.apk"
+          mkdir -p dist
+          cp "$APK_SRC" "dist/$APK_NAME"
+          APK_SHA256=$(sha256sum "dist/$APK_NAME" | awk '{print $1}')
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "Signed APK ready: dist/$APK_NAME (sha256=$APK_SHA256)"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: RpaGameVault-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: dist/${{ steps.build_apk.outputs.apk_name }}
           retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APK_NAME: ${{ steps.build_apk.outputs.apk_name }}
+          APK_SHA256: ${{ steps.build_apk.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          APK_PATH="dist/$APK_NAME"
+          COMMIT_MSG=$(git log -1 --pretty=%B)
+          {
+            echo "## 路游 $TAG (Build $VERSION_CODE)"
+            echo ""
+            echo "$COMMIT_MSG"
+            echo ""
+            echo "---"
+            echo "- 安装包：\`$APK_NAME\`"
+            echo "- SHA-256：\`$APK_SHA256\`"
+            echo "- 固定正式签名：支持在旧版正式版之上直接覆盖升级（保留全部游戏列表与权限）。"
+            echo ""
+            echo "<!-- versionCode:${VERSION_CODE} -->"
+            echo "<!-- sha256:${APK_SHA256} -->"
+          } > dist/release_notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --clobber
+            gh release edit "$TAG" --title "路游 $TAG" --notes-file dist/release_notes.md --latest
+          else
+            gh release create "$TAG" "$APK_PATH" --title "路游 $TAG" --notes-file dist/release_notes.md --latest
+          fi
+
+      - name: Clean temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/luyou-release.p12"
